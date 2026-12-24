@@ -17,6 +17,7 @@
  *   - Default: SDK (with localhost host) — healthCheck reports actual state.
  */
 
+import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
 import type {
   HostServices,
@@ -66,18 +67,9 @@ interface AIFileAttachment {
 }
 
 type AISessionStatus =
-  | "active"
-  | "idle"
-  | "processing"
-  | "error"
-  | "terminated";
+  "active" | "idle" | "processing" | "error" | "terminated";
 type AILogType =
-  | "input"
-  | "output"
-  | "thinking"
-  | "event"
-  | "error"
-  | "metadata";
+  "input" | "output" | "thinking" | "event" | "error" | "metadata";
 
 export type PermissionMode = "plan" | "acceptEdits" | "fullAuto";
 
@@ -282,7 +274,6 @@ function resolveCliBin(): string {
   if (found) return found;
   return platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
 
 const DISPLAY_NAME = "Ollama";
 const DEFAULT_MODEL = "llama3.2";
@@ -630,14 +621,26 @@ class OllamaSdkAdapter implements ProviderAdapter {
 
 class OllamaCliAdapter implements ProviderAdapter {
   readonly mode: ProviderMode = "cli";
+  private resolveConnection: OllamaConnectionResolver;
 
-  private buildEnv(): Record<string, string> {
+  constructor(resolveConnection: OllamaConnectionResolver) {
+    this.resolveConnection = resolveConnection;
+  }
+
+  /**
+   * Environment for one `ollama` process. The host and API key come from the
+   * profile that owns this adapter, so two profiles of one agent never talk to
+   * each other's Ollama server or use each other's key.
+   */
+  private async buildEnv(): Promise<Record<string, string>> {
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (typeof v === "string") env[k] = v;
     }
-    // Surface OLLAMA_HOST / OLLAMA_API_KEY (already in env if set);
-    // nothing extra to inject here.
+    const conn = await this.resolveConnection();
+    env["OLLAMA_HOST"] = conn.host;
+    if (conn.apiKey) env["OLLAMA_API_KEY"] = conn.apiKey;
+    else delete env["OLLAMA_API_KEY"];
     return env;
   }
 
@@ -664,11 +667,11 @@ class OllamaCliAdapter implements ProviderAdapter {
       ...permissionFlags(config.permissionMode),
     ];
 
-    const proc = Bun.spawn([CLI_BIN, ...args], {
+    const proc = Bun.spawn([resolveCliBin(), ...args], {
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
-      env: this.buildEnv(),
+      env: await this.buildEnv(),
       timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
     });
 
@@ -721,11 +724,11 @@ class OllamaCliAdapter implements ProviderAdapter {
       ...permissionFlags(config.permissionMode),
     ];
 
-    const proc = Bun.spawn([CLI_BIN, ...args], {
+    const proc = Bun.spawn([resolveCliBin(), ...args], {
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
-      env: this.buildEnv(),
+      env: await this.buildEnv(),
       timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
     });
 
@@ -771,7 +774,7 @@ class OllamaCliAdapter implements ProviderAdapter {
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
     try {
-      const proc = Bun.spawnSync([CLI_BIN, "--version"], {
+      const proc = Bun.spawnSync([resolveCliBin(), "--version"], {
         timeout: 5000,
         stdout: "pipe",
         stderr: "ignore",
@@ -838,6 +841,27 @@ class OllamaProvider implements AIAgentProvider {
         if (trimmedHost) this.cachedHost = trimmedHost;
       })
       .catch(() => {});
+  }
+
+  /** Ends every session of this profile; one failing session does not stop the rest. */
+  async destroyAllSessions(): Promise<void> {
+    await Promise.all(
+      Array.from(this.sessions.keys()).map((id) =>
+        this.destroySession(id).catch(() => {}),
+      ),
+    );
+  }
+
+  /** Drops every per-profile reference so a stopped profile keeps nothing in memory. */
+  dispose(): void {
+    this.sessions.clear();
+    this.cachedApiKey = undefined;
+    this.cachedHost = undefined;
+    this.adapter = null;
+    this.activeMode = null;
+    this.hostServices = null;
+    this.logIngester = null;
+    this.logger = null;
   }
 
   getSupportedModes(): ProviderMode[] {
@@ -938,7 +962,7 @@ class OllamaProvider implements AIAgentProvider {
     this.adapter =
       mode === "sdk"
         ? new OllamaSdkAdapter(() => this.resolveConnection())
-        : new OllamaCliAdapter();
+        : new OllamaCliAdapter(() => this.resolveConnection());
     this.activeMode = mode;
     this.log("info", `Adapter initialized in ${mode} mode`);
     return this.adapter;
@@ -1144,9 +1168,9 @@ class OllamaProvider implements AIAgentProvider {
       streaming: true,
       vision: false,
       fileAttachments: true,
-      // Ollama supports tool calling for many models (e.g. llama3.1+,
-      // qwen2.5, mistral-nemo); expose it as a capability.
-      toolUse: true,
+      // The plugin sends plain chat prompts and does not run tool calls, so it
+      // does not claim tool use even though some Ollama models support it.
+      toolUse: false,
       mcpSupport: false,
       voiceMode: false,
       cancelSupport: true,
@@ -1363,7 +1387,7 @@ void DEFAULT_MAX_TOKENS;
 
 function getCliVersion(): string | null {
   try {
-    const proc = Bun.spawnSync([CLI_BIN, "--version"], {
+    const proc = Bun.spawnSync([resolveCliBin(), "--version"], {
       timeout: 5000,
       stdout: "pipe",
       stderr: "ignore",
@@ -1453,53 +1477,76 @@ function createPrereqsRoutes() {
 }
 
 const PLUGIN_NAME = "ollama";
-const PLUGIN_VERSION = "1.0.0";
 
-const provider = new OllamaProvider();
-
-const lifecycle = createLifecycleHooks({
-  name: PLUGIN_NAME,
-  telemetryEventName: "ai.provider.ready",
-  onInit: (hostServices: HostServices) => {
-    provider.setHostServices(hostServices);
-    new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, hostServices).emit(
-      "ai.provider.ready",
-      { provider: PLUGIN_NAME },
-    );
-  },
-  onShutdown: () => {
-    for (const [id] of (provider as OllamaProvider)["sessions"]) {
-      provider.destroySession(id).catch(() => {});
+/** The version in package.json, so `vibe plugin list` shows the released version (BOFF-25807). */
+function readPackageVersion(): string {
+  try {
+    const pkgPath = new URL("../package.json", import.meta.url);
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      version?: unknown;
+    };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
     }
-  },
-});
+  } catch {
+    /* fallback below if package.json is unavailable */
+  }
+  return "0.0.0";
+}
+
+const PLUGIN_VERSION = readPackageVersion();
 
 type OllamaVibePlugin = VibePlugin & {
   providers?: { ai?: AIAgentProvider };
 };
 
-export const createPlugin = (_ctx: ProfileContext): OllamaVibePlugin => ({
-  capabilities: {
-    secrets: "read",
-    subprocess: true,
-    gateway: false,
-    telemetry: true,
-  },
-  name: PLUGIN_NAME,
-  version: PLUGIN_VERSION,
-  description:
-    "Ollama AI agent provider for VibeControls (dual-mode: SDK + CLI, Cloud + self-hosted)",
-  tags: ["provider", "integration"],
-  apiPrefix: API_PREFIX,
-  prerequisites: [
-    {
-      name: CLI_COMMAND,
-      kind: "binary",
-      requiresSudo: false,
+/**
+ * One provider per profile: each profile gets its own sessions, cached host
+ * and key, adapter and lifecycle, and stopping one profile leaves the others
+ * running (BOFF-25808, the same fix as BOFF-17650 for the other providers).
+ */
+export const createPlugin = (_ctx: ProfileContext): OllamaVibePlugin => {
+  const provider = new OllamaProvider();
+
+  const lifecycle = createLifecycleHooks({
+    name: PLUGIN_NAME,
+    telemetryEventName: "ai.provider.ready",
+    onInit: (hostServices: HostServices) => {
+      provider.setHostServices(hostServices);
+      new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, hostServices).emit(
+        "ai.provider.ready",
+        { provider: PLUGIN_NAME },
+      );
     },
-  ],
-  providers: { ai: provider },
-  createRoutes: () => createPrereqsRoutes(),
-  onServerStart: lifecycle.onServerStart,
-  onServerStop: lifecycle.onServerStop,
-});
+    onShutdown: async () => {
+      await provider.destroyAllSessions();
+      provider.dispose();
+    },
+  });
+
+  return {
+    capabilities: {
+      secrets: "read",
+      subprocess: true,
+      gateway: false,
+      telemetry: true,
+    },
+    name: PLUGIN_NAME,
+    version: PLUGIN_VERSION,
+    description:
+      "Ollama AI agent provider for VibeControls (dual-mode: SDK + CLI, Cloud + self-hosted)",
+    tags: ["provider", "integration"],
+    apiPrefix: API_PREFIX,
+    prerequisites: [
+      {
+        name: CLI_COMMAND,
+        kind: "binary",
+        requiresSudo: false,
+      },
+    ],
+    providers: { ai: provider },
+    createRoutes: () => createPrereqsRoutes(),
+    onServerStart: lifecycle.onServerStart,
+    onServerStop: lifecycle.onServerStop,
+  };
+};
