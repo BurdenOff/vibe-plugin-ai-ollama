@@ -24,6 +24,17 @@ AI **providers** implement the `AIProvider` contract from `@vibecontrols/vibe-pl
 
 This package is a **provider** registered against the `@vibecontrols/vibe-plugin-ai` meta plugin. Install the meta plugin first; this provider plugs into it.
 
+## Configure
+
+| Setting          | Meaning                                                                                                                                                                                                       |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OLLAMA_HOST`    | Address of the Ollama server, for example `http://localhost:11434` or a GPU box on your network. Defaults to `http://localhost:11434`, or to Ollama Cloud (`https://ollama.com`) when only an API key is set. |
+| `OLLAMA_API_KEY` | Only for Ollama Cloud.                                                                                                                                                                                        |
+
+Store them in the agent config (per profile) or the environment. The plugin talks to the server through the `ollama` npm client (SDK mode, the default) or runs `ollama run` when you switch to CLI mode. Each agent profile keeps its own host, key, sessions and settings, and the CLI gets the profile's host and key in its environment.
+
+The plugin sends plain chat prompts: attached files are added to the prompt as text, and it does not run tool calls.
+
 ## Upstream
 
 - **Ollama** — <https://github.com/ollama/ollama>
@@ -31,8 +42,8 @@ This package is a **provider** registered against the `@vibecontrols/vibe-plugin
 ## More
 
 - npm: <https://www.npmjs.com/package/@vibecontrols/vibe-plugin-ai-ollama>
-- Source: <https://github.com/algoshred/vibe-plugin-ai-ollama>
-- Plugin contract / SDK: <https://github.com/algoshred/vibecontrols-plugin-sdk>
+- Source: <https://github.com/BurdenOff/vibe-plugin-ai-ollama>
+- Plugin contract / SDK: <https://github.com/BurdenOff/vibecontrols-plugin-sdk>
 - Plugin catalogue: <https://vibecontrols.com/plugins/ai-ollama>
 
 <!-- VIBECONTROLS_OSS_BODY_END -->
@@ -47,8 +58,8 @@ This package is a **provider** registered against the `@vibecontrols/vibe-plugin
 
 - Website: <https://vibecontrols.com>
 - Documentation: <https://docs.vibecontrols.com>
-- Plugin SDK: <https://github.com/algoshred/vibecontrols-plugin-sdk>
-- All plugins: <https://github.com/algoshred?q=vibe-plugin-&type=all>
+- Plugin SDK: <https://github.com/BurdenOff/vibecontrols-plugin-sdk>
+- All plugins: <https://github.com/BurdenOff?q=vibe-plugin-&type=all>
 
 ## Credits
 

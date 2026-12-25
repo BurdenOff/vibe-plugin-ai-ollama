@@ -317,7 +317,7 @@ describe("OllamaProvider", () => {
       expect(caps.streaming).toBe(true);
       expect(caps.vision).toBe(false);
       expect(caps.fileAttachments).toBe(true);
-      expect(caps.toolUse).toBe(true);
+      expect(caps.toolUse).toBe(false);
       expect(caps.mcpSupport).toBe(false);
       expect(caps.cancelSupport).toBe(true);
       expect(caps.modelListing).toBe(true);

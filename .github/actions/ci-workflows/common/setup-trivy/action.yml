@@ -1,0 +1,10 @@
+# vendored from BurdenOff/ci-workflows@2a572d0a1bbfd5c8b80d161afff9ccca0881ceba
+# source: actions/common/setup-trivy/action.yml. Do not edit: regenerate with scripts/vendor.ts in BurdenOff/ci-workflows.
+name: setup-trivy
+description: Install the pinned official Trivy binary after checking its release archive hash and executable version.
+runs:
+  using: composite
+  steps:
+    - name: Install checksum-verified Trivy
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/install.sh"

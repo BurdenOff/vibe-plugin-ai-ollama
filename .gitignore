@@ -5,4 +5,7 @@ dist
 
 .build-sha
 **/.build-sha
-.boff/
+coverage/
+junit.xml
+sanity.log
+.eslintcache

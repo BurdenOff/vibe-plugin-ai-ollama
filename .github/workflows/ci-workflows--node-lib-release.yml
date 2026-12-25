@@ -1,0 +1,984 @@
+# vendored from BurdenOff/ci-workflows@2a572d0a1bbfd5c8b80d161afff9ccca0881ceba
+# source: .github/workflows/node-lib-release.yml. Do not edit: regenerate with scripts/vendor.ts in BurdenOff/ci-workflows.
+# Moved from BurdenOff/dev .github/workflows/node-lib-release.yml (BOFF-10675, plan section 8).
+# Behaviour is unchanged; the dev copy stays for its existing callers. Added:
+# `runs-on` and `timeout-minutes` inputs (defaults = the old fixed values).
+#
+# Reusable release: build and publish one npm package at a CalVer version (G60).
+#
+# Called from a client repo's .github/workflows/release.yml. Start that file from
+# platform/context/delivery/cicd/templates/release-npm.yml.tmpl, which also chains
+# common-release-finalize.yml (registry landing check, git tag, GitHub Release).
+#
+# Version (CalVer YYYY.MDD.PATCH, the fleet scheme):
+#   * a pushed CalVer tag releases exactly that version;
+#   * a workflow_dispatch with `version` releases that version;
+#   * a workflow_dispatch without it releases today's next free patch, counting
+#     both what the registry already has and the repo's existing tags.
+# A version the registry already has is refused, a tag that already points at a
+# different commit is refused, and the released commit must be on
+# `release-branch` (main): a tag on an unmerged branch cannot publish.
+#
+# Gates before publishing: the checks on the release commit (job `checks`,
+# input `required-workflows`: the CI or PR Check run of the push to main must
+# have succeeded), no local dependency references in package.json (file:,
+# link:, workspace:, portal:), frozen install, the caller's verify command
+# (lint / type-check / tests), build after the version is stamped into
+# package.json, then a pack check (name, not private, every `bin` target and the
+# `main`/`types` entry are in the tarball).
+#
+# Three jobs (BOFF-17508, BOFF-33154):
+#   checks  (self-hosted, `actions: read` only): waits for the checks on the
+#           release commit (actions/npm/require-workflows.sh, inline); no
+#           checkout and no repository code.
+#   build   (self-hosted, vars.LINUX_TRUSTED_RUNNER): every other gate, the
+#           plugin signature (PLUGIN_SIGNING_KEY stays on the self-hosted
+#           runner), `npm pack`, and an upload of the signed tarball
+#           (retention 1 day). Holds no npm write credential.
+#   publish (GitHub-hosted ubuntu-latest, 5 min, the only job with
+#           `id-token: write`): download the tarball and run one
+#           `npm publish <tarball>`. npm trusted publishing (OIDC) only works
+#           on GitHub-hosted runners. No checkout, no Bun, no install, no
+#           repository code.
+# The landing check is common-release-finalize.yml's (self-hosted), as before.
+#
+# auth-mode (BOFF-17508):
+#   oidc (default): npm trusted publishing. No token reaches the publish job, so
+#     a missing trusted publisher fails loudly. Register the CALLER workflow
+#     file (not this one) for each package:
+#       npm trust github <pkg> --file release.yml --repo BurdenOff/<repo> --allow-publish --yes
+#     and keep package.json "repository" at
+#     git+https://github.com/BurdenOff/<repo>.git (npm compares it with the
+#     repository in the OIDC token). A package that was never published needs
+#     its first publish by hand before a trusted publisher can be added.
+#   token: rollback only. The NPM_TOKEN secret (for a vibe-plugin-* repo, its
+#     NPMJS_VIBECONTROLS_TOKEN), in the same hosted job.
+#
+# Apple code signing and notarisation (BOFF-18070): a package that ships a
+# macOS app bundle (for example @vibecontrols/vibe-plugin-desk-macos) passes
+# the optional APPLE_* secrets below and sets `macos-notarise: true`. They are
+# handed to the build command's environment only (as APPLE_* plus
+# MACOS_NOTARISE=true|false), never to the sign, pack or publish steps, and the
+# publish job never sees them. The build command signs, notarises and staples
+# the bundle; the plugin signature is made after it, so it covers the stapled
+# bundle. With `macos-notarise: true` the run fails before the build when any
+# of the five secrets is missing, so a release never falls back to an ad-hoc
+# signature by accident.
+#
+# Provenance: `npm publish --provenance` is only accepted for PUBLIC source
+# repositories; npm rejects it for private ones. The `provenance` input applies
+# to auth-mode token only. Under oidc it is ignored (with a warning): npm
+# generates provenance by itself for a public repository and skips it for a
+# private one, and passing --provenance from a private repository fails.
+#
+# Caller permissions: the calling job grants `contents: read`,
+# `id-token: write` (both modes: the publish job always requests it) and
+# `actions: read` (the checks job, BOFF-33154). A caller that moves its pin
+# past v2026.1224.x without `actions: read` fails at start-up, before anything
+# is built.
+#
+# Access: BurdenOff/ci-workflows is private. Its Actions access level must be
+# "organization" (Settings -> Actions -> Access) for other org repos to call this.
+
+name: Release (npm, reusable)
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: "Runner label for the self-hosted build job. The publish job always runs on ubuntu-latest."
+        required: false
+        type: string
+        default: ""
+      timeout-minutes:
+        description: "Build job timeout in minutes."
+        required: false
+        type: number
+        default: 20
+      package-name:
+        description: "Expected package.json name, e.g. @fluidgrids/cli. The run fails if package.json says otherwise."
+        required: true
+        type: string
+      version:
+        description: "Explicit CalVer version for a dispatch run. Empty = next free patch for today."
+        required: false
+        type: string
+        default: ""
+      working-directory:
+        description: "Directory holding package.json, relative to the repo root."
+        required: false
+        type: string
+        default: "."
+      bun-version-file:
+        description: "Bun version file, relative to the repo root."
+        required: false
+        type: string
+        default: ".bun-version"
+      node-version:
+        description: "Node.js major used for npm (24 ships npm 11)."
+        required: false
+        type: string
+        default: "24"
+      verify-command:
+        description: "Lint, type-check and test command, run after install, e.g. 'bun run lint:check && bun run type-check && bun run test'."
+        required: true
+        type: string
+      build-command:
+        description: "Build command, run after the version is stamped into package.json."
+        required: false
+        type: string
+        default: "bun run build"
+      dist-tag:
+        description: "npm dist-tag to publish under."
+        required: false
+        type: string
+        default: "latest"
+      provenance:
+        description: "Publish with --provenance (auth-mode token only; ignored under oidc). Public source repositories only."
+        required: false
+        type: boolean
+        default: false
+      release-branch:
+        description: "Branch the released commit must be on."
+        required: false
+        type: string
+        default: "main"
+      dry-run:
+        description: "Run every gate and `npm publish --dry-run`; publish nothing. Branch gates only warn."
+        required: false
+        type: boolean
+        default: false
+      auth-mode:
+        description: "'oidc' (npm trusted publishing, the default) or 'token' (the NPM_TOKEN secret)."
+        required: false
+        type: string
+        default: "oidc"
+      signing-key-id:
+        description: "Id of the VibeControls plugin signing key (BOFF-16561). When set, the built package is signed with the PLUGIN_SIGNING_KEY secret and the packed tarball is verified before publishing. Empty = do not sign unless require-signing is true."
+        required: false
+        type: string
+        default: ""
+      require-signing:
+        description: "Fail the release if plugin signing is not configured (signing-key-id or PLUGIN_SIGNING_KEY missing) (BOFF-25800). Set true for VibeControls plugins; defaults to false so non-plugin npm packages are unaffected."
+        required: false
+        type: boolean
+        default: false
+      required-workflows:
+        description: "Checks the release waits for on the release commit (BOFF-33154): 'auto' = every other run a push or dispatch started on that commit must succeed (none = the pull request checks were the gate); or a comma-separated list of workflow file names, e.g. 'pr-check.yml', of which at least one must run and all must succeed."
+        required: false
+        type: string
+        default: "auto"
+      required-workflows-timeout-minutes:
+        description: "Minutes the release waits for those checks before it fails."
+        required: false
+        type: number
+        default: 60
+      macos-notarise:
+        description: "Sign the macOS app bundle with the Developer ID certificate and notarise it in the build command (BOFF-18070). Needs the five APPLE_* secrets and a macOS runner. Exported to the build command as MACOS_NOTARISE=true|false."
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      NPM_TOKEN:
+        description: "npm token with publish rights on the package scope. Only for auth-mode token."
+        required: false
+      NPM_READ_TOKEN:
+        description: "Read-only token for private dependencies. NPM_TOKEN is never used for installs (BOFF-17508)."
+        required: false
+      PLUGIN_SIGNING_KEY:
+        description: "Ed25519 private key (PKCS#8 PEM) that signs a VibeControls plugin. Required when signing-key-id is set or require-signing is true."
+        required: false
+      APPLE_DEVELOPER_ID_P12:
+        description: "Base64 of the Developer ID Application certificate and private key (.p12). Build command only; required when macos-notarise is true."
+        required: false
+      APPLE_DEVELOPER_ID_PASSWORD:
+        description: "Export password of APPLE_DEVELOPER_ID_P12. Build command only; required when macos-notarise is true."
+        required: false
+      APPLE_NOTARY_KEY:
+        description: "Base64 of the App Store Connect team API key (.p8) used by notarytool. Build command only; required when macos-notarise is true."
+        required: false
+      APPLE_NOTARY_KEY_ID:
+        description: "Key ID of APPLE_NOTARY_KEY. Build command only; required when macos-notarise is true."
+        required: false
+      APPLE_NOTARY_ISSUER_ID:
+        description: "Issuer ID (UUID) of APPLE_NOTARY_KEY. Build command only; required when macos-notarise is true."
+        required: false
+    outputs:
+      version:
+        description: "The CalVer version that was (or, in a dry run, would have been) published."
+        value: ${{ jobs.build.outputs.version }}
+      package-name:
+        description: "The published package name."
+        value: ${{ inputs.package-name }}
+
+permissions: {}
+
+jobs:
+  # The release commit is on main, and the check that runs again on the push
+  # to main can still fail there (a sister repository drifted, a new Trivy
+  # database, gitleaks on the merged history). The build, and so the publish,
+  # waits for those runs and stops unless they succeeded (BOFF-33154). This job
+  # only reads the Actions API: no checkout, no repository code, no secret.
+  checks:
+    name: Wait for the checks on the release commit
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.required-workflows-timeout-minutes }}
+    permissions:
+      actions: read
+    steps:
+      # Inline because the job has no checkout; actions/npm/require-workflows.sh
+      # is the canonical copy (tests/require-workflows.test.ts).
+      - name: Wait for the checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.sha }}
+          REQUIRED_WORKFLOWS: ${{ inputs.required-workflows }}
+          TIMEOUT_MINUTES: ${{ inputs.required-workflows-timeout-minutes }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          #!/usr/bin/env bash
+          # require-workflows: wait until the checks that ran on the release commit have
+          # finished, and fail unless they succeeded (BOFF-33154, CI audit BOFF-32810).
+          #
+          # A release builds and publishes one commit. The pull request checks passed
+          # before that commit reached main, but the check that runs again on the push to
+          # main (the repository's CI or PR Check workflow) can still fail there: a sister
+          # repository drifted, a new Trivy database flags a dependency, gitleaks finds a
+          # secret in the merged history. A publish must not overtake that run, so this
+          # step polls the Actions API for the runs on the release commit and blocks the
+          # build until they are green.
+          #
+          # Environment:
+          #   GH_TOKEN              token with `actions: read` on the repository
+          #   GITHUB_API_URL        e.g. https://api.github.com
+          #   GITHUB_REPOSITORY     owner/repo
+          #   RELEASE_SHA           the commit being released
+          #   SELF_WORKFLOW_PATH    .github/workflows/<file> of the calling workflow; its
+          #                         own runs are never waited for. Derived from
+          #                         WORKFLOW_REF (github.workflow_ref) when unset.
+          #   REQUIRED_WORKFLOWS    'auto' or a comma-separated list of workflow file
+          #                         names (e.g. 'pr-check.yml' or 'ci.yml')
+          #   TIMEOUT_MINUTES       give up after this many minutes (default 60)
+          #   APPEAR_SECONDS        how long a run may take to show up (default 120 in
+          #                         auto mode, 600 for a named list)
+          #   POLL_SECONDS          seconds between polls (default 30)
+          #   DRY_RUN               'true': report the state once and never fail
+          #
+          # Modes:
+          #   auto   every run on the commit that a push or a manual dispatch started,
+          #          except runs of the calling workflow, must end in success (or
+          #          skipped, when every job of that workflow was skipped). A repository
+          #          that runs no check on main passes after APPEAR_SECONDS with a
+          #          notice: its pull request checks were the gate.
+          #   list   each named workflow that ran on the commit must end in success, and
+          #          at least one of them must have run; a skipped run fails.
+          # The newest run of each workflow counts, so a re-run that passed replaces a
+          # failed attempt. Exit 0 = release may proceed, 1 = blocked.
+          #
+          # node-lib-release.yml runs this inline in its checks job, which has no
+          # checkout (so it also works when vendored into a public repository); this
+          # file is the canonical copy and tests/require-workflows.test.ts fails when
+          # the inline copy drifts from it.
+          set -euo pipefail
+
+          : "${GH_TOKEN:?GH_TOKEN is required}"
+          : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+          : "${RELEASE_SHA:?RELEASE_SHA is required}"
+          api="${GITHUB_API_URL:-https://api.github.com}"
+          mode_input="${REQUIRED_WORKFLOWS:-auto}"
+          self_path="${SELF_WORKFLOW_PATH:-}"
+          if [ -z "$self_path" ] && [ -n "${WORKFLOW_REF:-}" ]; then
+            # owner/repo/.github/workflows/<file>@<ref> of the calling workflow.
+            self_path="${WORKFLOW_REF#"${GITHUB_REPOSITORY}"/}"
+            self_path="${self_path%%@*}"
+          fi
+          timeout_minutes="${TIMEOUT_MINUTES:-60}"
+          poll="${POLL_SECONDS:-30}"
+          dry_run="${DRY_RUN:-false}"
+
+          trimmed=$(tr -d '[:space:]' <<<"$mode_input")
+          if [ -z "$trimmed" ]; then
+            echo "::error::required-workflows is empty; use 'auto' or name the workflow files that check main"
+            exit 1
+          fi
+          if [ "$trimmed" = "auto" ]; then
+            mode=auto
+            files_json='[]'
+            appear="${APPEAR_SECONDS:-120}"
+          else
+            mode=list
+            files_json=$(jq -cR 'split(",") | map(select(length > 0))' <<<"$trimmed")
+            if jq -e 'any(.[]; test("^[A-Za-z0-9_.-]+\\.ya?ml$") | not)' <<<"$files_json" >/dev/null; then
+              echo "::error::required-workflows must be 'auto' or workflow file names such as 'ci.yml,pr-check.yml', not '${mode_input}'"
+              exit 1
+            fi
+            appear="${APPEAR_SECONDS:-600}"
+          fi
+
+          # shellcheck disable=SC2016 # jq program, not shell
+          filter='
+            [.workflow_runs[]
+              | select(.event == "push" or .event == "workflow_dispatch")
+              | .path = ((.path // "") | sub("@.*$"; ""))
+              | select(.path != $self)
+              | select(if $mode == "auto" then true
+                       else (.path as $p | $files | any(.[]; $p == (".github/workflows/" + .))) end)]
+            | group_by(.path)
+            | map(max_by(.created_at))
+            | map({path, status, conclusion, url: .html_url})'
+
+          start=$(date +%s)
+          deadline=$((start + timeout_minutes * 60))
+          errors=0
+          echo "Release commit ${RELEASE_SHA}: waiting for ${mode_input} (mode ${mode}, at most ${timeout_minutes} min)"
+
+          while :; do
+            now=$(date +%s)
+            if ! body=$(curl -fsS --max-time 30 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "${api}/repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${RELEASE_SHA}&per_page=100"); then
+              errors=$((errors + 1))
+              if [ "$errors" -ge 5 ]; then
+                echo "::error::could not list the workflow runs of ${RELEASE_SHA} (5 failed requests); does the calling job grant 'actions: read'?"
+                exit 1
+              fi
+              echo "::warning::listing the workflow runs failed (attempt ${errors}); retrying"
+              sleep "$poll"
+              continue
+            fi
+            errors=0
+            runs=$(jq -c --arg mode "$mode" --arg self "$self_path" --argjson files "$files_json" "$filter" <<<"$body")
+            count=$(jq 'length' <<<"$runs")
+            jq -r '.[] | "  \(.path): \(.status) \(.conclusion // "-") \(.url)"' <<<"$runs"
+
+            if [ "$mode" = "auto" ]; then ok='["success","skipped"]'; else ok='["success"]'; fi
+            failed=$(jq -c --argjson ok "$ok" '[.[] | select(.status == "completed" and ((.conclusion // "") as $c | $ok | index($c) | not))]' <<<"$runs")
+            pending=$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")
+
+            verdict=""
+            if [ "$(jq 'length' <<<"$failed")" -gt 0 ]; then
+              verdict="fail"
+              message="a required check did not succeed on ${RELEASE_SHA}: $(jq -r 'map("\(.path) (\(.conclusion))") | join(", ")' <<<"$failed")"
+            elif [ "$count" -gt 0 ] && [ "$pending" -eq 0 ]; then
+              verdict="pass"
+              message="every required check on ${RELEASE_SHA} succeeded"
+            elif [ "$count" -eq 0 ] && [ $((now - start)) -ge "$appear" ]; then
+              if [ "$mode" = "auto" ]; then
+                verdict="pass"
+                message="no other push or dispatch workflow ran on ${RELEASE_SHA}; the pull request checks were the gate"
+              else
+                verdict="fail"
+                message="none of ${mode_input} ran on ${RELEASE_SHA} within $((appear / 60)) min (a paths filter can skip a docs-only commit: run the check with workflow_dispatch on that commit, then re-run the release)"
+              fi
+            elif [ "$now" -ge "$deadline" ]; then
+              verdict="fail"
+              message="the checks on ${RELEASE_SHA} did not finish within ${timeout_minutes} min"
+            elif [ "$dry_run" = "true" ]; then
+              verdict="pass"
+              message="dry run: not waiting for the checks on ${RELEASE_SHA} (${count} found, ${pending} unfinished)"
+            fi
+
+            case "$verdict" in
+              pass)
+                echo "::notice::${message}"
+                exit 0
+                ;;
+              fail)
+                if [ "$dry_run" = "true" ]; then
+                  echo "::warning::dry run: ${message}"
+                  exit 0
+                fi
+                echo "::error::${message}"
+                exit 1
+                ;;
+            esac
+            sleep "$poll"
+          done
+
+  build:
+    name: Build, sign and pack
+    needs: checks
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      integrity: ${{ steps.tarball.outputs.integrity }}
+      artifact: ${{ steps.tarball.outputs.artifact }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the auth mode
+        env:
+          AUTH_MODE: ${{ inputs.auth-mode }}
+        run: |
+          case "$AUTH_MODE" in
+            oidc | token) echo "npm auth mode: ${AUTH_MODE}" ;;
+            *) echo "::error::auth-mode must be 'oidc' or 'token', not '${AUTH_MODE}'"; exit 1 ;;
+          esac
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      - name: Check the package name
+        env:
+          PACKAGE_NAME: ${{ inputs.package-name }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          actual=$(jq -r '.name // empty' package.json)
+          if [ "$actual" != "$PACKAGE_NAME" ]; then
+            echo "::error::package.json name is '${actual}', the caller expects '${PACKAGE_NAME}'"
+            exit 1
+          fi
+          if [ "$(jq -r '.private // false' package.json)" = "true" ]; then
+            echo "::error::package.json has \"private\": true; npm would refuse to publish it"
+            exit 1
+          fi
+
+      # A local reference would resolve against this checkout and publish a
+      # package that no consumer can install (BOFF-33154; the guard mcp-libs
+      # carried before it moved to this workflow).
+      - name: Refuse local dependency references
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          local_refs=$(jq -r '[paths(strings) as $p | {path: ($p | map(tostring) | join(".")), value: getpath($p)}
+            | select(.value | test("^(file|link|workspace|portal):"))] | .[] | "\(.path)=\(.value)"' package.json)
+          if [ -n "$local_refs" ]; then
+            echo "::error::package.json holds local references (file:, link:, workspace:, portal:), which npm consumers cannot resolve:"
+            printf '%s\n' "$local_refs"
+            exit 1
+          fi
+
+      - name: Resolve the release version
+        id: version
+        env:
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_BRANCH: ${{ inputs.release-branch }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          err="$RUNNER_TEMP/npm-view.err"
+          if out=$(npm view "$PACKAGE_NAME" versions --json 2>"$err"); then
+            EXISTING_VERSIONS=$(jq -r 'if type == "array" then .[] else . end' <<<"$out")
+          elif grep -q 'E404' "$err" || grep -q 'E404' <<<"$out"; then
+            EXISTING_VERSIONS=""
+            echo "::notice::${PACKAGE_NAME} is not on npm yet; this is its first release"
+          else
+            echo "::error::could not list the published versions of ${PACKAGE_NAME}"
+            cat "$err"
+            exit 1
+          fi
+          EXISTING_TAGS=$(git tag -l)
+
+          # --- calver:begin ---
+          calver_valid() {
+            local v="$1" mdd month day
+            [[ "$v" =~ ^([0-9]{4})\.([1-9][0-9]{0,3})\.(0|[1-9][0-9]*)$ ]] || return 1
+            mdd="${BASH_REMATCH[2]}"
+            month=$((mdd / 100))
+            day=$((mdd % 100))
+            [ "$month" -ge 1 ] && [ "$month" -le 12 ] && [ "$day" -ge 1 ] && [ "$day" -le 31 ]
+          }
+          today="${CALVER_TODAY:-$(date -u '+%Y%m%d')}"
+          prefix="${today:0:4}.$((10#${today:4:4}))"
+          if [ "$REF_TYPE" = "tag" ]; then
+            version="$REF_NAME"
+            source="tag"
+          elif [ -n "$INPUT_VERSION" ]; then
+            version="$INPUT_VERSION"
+            source="input"
+          else
+            max=0
+            while IFS= read -r v; do
+              case "$v" in
+                "$prefix".*)
+                  patch="${v#"$prefix".}"
+                  if [[ "$patch" =~ ^[0-9]+$ ]] && [ "$((10#$patch))" -gt "$max" ]; then
+                    max=$((10#$patch))
+                  fi
+                  ;;
+              esac
+            done < <(printf '%s\n%s\n' "$EXISTING_VERSIONS" "$EXISTING_TAGS")
+            version="${prefix}.$((max + 1))"
+            source="computed"
+          fi
+          if ! calver_valid "$version"; then
+            echo "::error::'${version}' is not a CalVer YYYY.MDD.PATCH version"
+            exit 1
+          fi
+          if printf '%s\n' "$EXISTING_VERSIONS" | grep -Fxq -- "$version"; then
+            echo "::error::${version} is already published; a registry version can never be replaced"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "source=${source}" >> "$GITHUB_OUTPUT"
+          # --- calver:end ---
+
+          # --- branch-gate:begin ---
+          gate_fail() {
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "::warning::dry run: $1"
+            else
+              echo "::error::$1"
+              exit 1
+            fi
+          }
+          if [ "$REF_TYPE" != "tag" ] && [ "$REF_NAME" != "$RELEASE_BRANCH" ]; then
+            gate_fail "releases run from ${RELEASE_BRANCH} or a CalVer tag, not '${REF_NAME}'"
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/${RELEASE_BRANCH}"; then
+            gate_fail "${GITHUB_SHA} is not on origin/${RELEASE_BRANCH}; merge it before releasing"
+          fi
+          if tagged=$(git rev-parse -q --verify "refs/tags/${version}^{commit}"); then
+            if [ "$tagged" != "$GITHUB_SHA" ]; then
+              echo "::error::tag ${version} already points at ${tagged}, not ${GITHUB_SHA}"
+              exit 1
+            fi
+          fi
+          # --- branch-gate:end ---
+          echo "Releasing ${PACKAGE_NAME}@${version} (${source}, ${EVENT_NAME})"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          # No binary cache saves from pull requests: saves are billed egress (BOFF-17809).
+          no-cache: ${{ github.event_name == 'pull_request' }}
+          bun-version-file: ${{ inputs.bun-version-file }}
+
+      - name: Install dependencies
+        env:
+          # Bun authenticates to the default registry with NPM_CONFIG_TOKEN, for
+          # private @burdenoff dependencies. Empty is fine for public ones.
+          NPM_CONFIG_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
+        working-directory: ${{ inputs.working-directory }}
+        run: bun install --frozen-lockfile
+
+      - name: Verify
+        env:
+          VERIFY_COMMAND: ${{ inputs.verify-command }}
+        working-directory: ${{ inputs.working-directory }}
+        run: bash -euo pipefail -c "$VERIFY_COMMAND"
+
+      - name: Stamp the version
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        working-directory: ${{ inputs.working-directory }}
+        run: npm version "$RELEASE_VERSION" --no-git-tag-version --allow-same-version
+
+      # Fails before the build, so a notarised release never degrades to an
+      # ad-hoc signature because a secret is missing (BOFF-18070). Prints only
+      # the names of missing secrets, never a value.
+      - name: Check the Apple notarisation secrets
+        if: inputs.macos-notarise
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          missing=()
+          for name in APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_PASSWORD APPLE_NOTARY_KEY APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
+            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::macos-notarise is true but these secrets are empty or not passed: ${missing[*]}"
+            exit 1
+          fi
+          if [ "$(uname -s)" != "Darwin" ]; then
+            echo "::error::macos-notarise needs a macOS runner (runs-on: macos-*), not $(uname -s)"
+            exit 1
+          fi
+
+      # The APPLE_* secrets reach this step only (BOFF-18070); the build
+      # command decides what to do with them from MACOS_NOTARISE.
+      - name: Build
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          MACOS_NOTARISE: ${{ inputs.macos-notarise }}
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        working-directory: ${{ inputs.working-directory }}
+        run: bash -euo pipefail -c "$BUILD_COMMAND"
+
+      # Fails closed when the caller requires plugin signing (BOFF-25800) so an
+      # unconfigured plugin repository can never silently publish an unsigned
+      # tarball that the agent would refuse.
+      - name: Check plugin signing configuration
+        if: inputs.require-signing
+        env:
+          SIGNING_KEY_ID: ${{ inputs.signing-key-id }}
+        run: |
+          key_id="${SIGNING_KEY_ID:-}"
+          if [ -z "${key_id//[[:space:]]/}" ]; then
+            echo "::error::require-signing is true but signing-key-id is empty; set repository variable VIBE_PLUGIN_SIGNING_KEY_ID and repository secret VIBE_PLUGIN_SIGNING_KEY before releasing"
+            exit 1
+          fi
+
+      # After the version stamp and the build, so the signature covers exactly
+      # the files that are packed; `npm pack --ignore-scripts` below changes
+      # nothing in the package directory, and the publish job uploads that
+      # exact signed tarball.
+      - name: Sign the plugin package
+        if: inputs.signing-key-id != '' || inputs.require-signing
+        uses: ./.github/actions/ci-workflows/node-lib/sign-plugin
+        env:
+          PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          key-id: ${{ inputs.signing-key-id }}
+
+      - name: Check the packed tarball
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          npm pack --dry-run --json --ignore-scripts > "$RUNNER_TEMP/pack.json"
+          jq -r '.[0].files[].path' "$RUNNER_TEMP/pack.json" | sed 's#^\./##' | sort -u > "$RUNNER_TEMP/packed.txt"
+          packed_version=$(jq -r '.[0].version' "$RUNNER_TEMP/pack.json")
+          if [ "$packed_version" != "$RELEASE_VERSION" ]; then
+            echo "::error::the tarball would carry version ${packed_version}, not ${RELEASE_VERSION}"
+            exit 1
+          fi
+          # Every file package.json promises must be in the tarball: a CLI whose
+          # bin target was not built installs, then fails on first run.
+          jq -r '
+            [ (if (.bin | type) == "string" then .bin
+               elif (.bin | type) == "object" then .bin[]
+               else empty end),
+              (.main // empty), (.types // empty), (.typings // empty) ]
+            | .[] | sub("^\\./"; "")' package.json > "$RUNNER_TEMP/promised.txt"
+          missing=0
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if ! grep -Fxq -- "$f" "$RUNNER_TEMP/packed.txt"; then
+              echo "::error::package.json names '${f}' but the tarball does not contain it"
+              missing=1
+            fi
+          done < "$RUNNER_TEMP/promised.txt"
+          [ "$missing" -eq 0 ]
+          echo "Tarball: $(wc -l < "$RUNNER_TEMP/packed.txt") files, $(jq -r '.[0].size' "$RUNNER_TEMP/pack.json") bytes"
+
+      - name: Pack the tarball for the publish job
+        id: tarball
+        env:
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/npm-tarball"
+          mkdir -p "$dest"
+          npm pack --json --ignore-scripts --pack-destination "$dest" > "$RUNNER_TEMP/packed.json"
+          file="$dest/$(jq -r '.[0].filename' "$RUNNER_TEMP/packed.json")"
+          integrity=$(jq -r '.[0].integrity // empty' "$RUNNER_TEMP/packed.json")
+          if ! [[ "$integrity" =~ ^sha512- ]]; then
+            echo "::error::npm pack reported no sha512 integrity for ${file}"
+            exit 1
+          fi
+          {
+            echo "tarball=${file}"
+            echo "integrity=${integrity}"
+            echo "artifact=npm-tarball-$(printf '%s' "${PACKAGE_NAME#@}" | tr -c 'A-Za-z0-9._-' '-')-${RELEASE_VERSION}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Packed ${file} (${integrity})"
+
+      - name: Keep the tarball for the publish job
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.tarball.outputs.artifact }}
+          path: ${{ steps.tarball.outputs.tarball }}
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Summary
+        if: always()
+        env:
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          {
+            echo "### npm release: built and packed"
+            echo "* Package: \`${PACKAGE_NAME}@${RELEASE_VERSION:-unresolved}\`"
+            echo "* Dry run: ${DRY_RUN}"
+            echo "* The publish job (GitHub-hosted) uploads this tarball; landing on the registry is checked by common-release-finalize.yml: npm can report success for a version that never appears."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish to npm
+    needs: build
+    # npm trusted publishing (OIDC) only works on GitHub-hosted runners, so this
+    # is the one job that leaves the self-hosted pool (BOFF-17508). It runs no
+    # repository code: no checkout, no Bun, no install. It downloads the
+    # tarball the build job packed and runs one registry write.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download the packed tarball
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/npm-tarball
+
+      # No registry-url: setup-node would write an .npmrc that reads
+      # NODE_AUTH_TOKEN, and a token must not stand in for the OIDC exchange.
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      # The script is the canonical actions/npm/publish-step.sh, kept inline
+      # because this job has no checkout (tests/npm-publish-job.test.ts).
+      - name: Publish to npm
+        id: publish
+        env:
+          AUTH_MODE: ${{ inputs.auth-mode }}
+          # Empty under oidc: npm must authenticate with the OIDC token only.
+          NODE_AUTH_TOKEN: ${{ inputs.auth-mode == 'token' && secrets.NPM_TOKEN || '' }}
+          TARBALL_DIR: ${{ runner.temp }}/npm-tarball
+          EXPECTED_INTEGRITY: ${{ needs.build.outputs.integrity }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          ACTION: publish
+          PACKAGE_NAME: ${{ inputs.package-name }}
+          PUBLISH_TAG: ${{ inputs.dist-tag }}
+          EXTRA_TAG: ''
+          PROVENANCE: ${{ inputs.provenance }}
+          ACCESS: public
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          # The npm publish step of the GitHub-hosted publish job (BOFF-17508).
+          # Canonical copy of the `run:` block of the "Publish to npm" step that
+          # mfe-publish.yml, mfe-release.yml, fe-libs-publish.yml and node-lib-release.yml
+          # carry inline (the hosted job has no checkout, so it cannot run a file from
+          # this repository). tests/npm-publish-job.test.ts fails when a workflow's copy
+          # differs from this file, and runs it against a stand-in npm.
+          #
+          # auth-mode oidc: npm trusted publishing. No token exists in this step and the
+          # userconfig is empty, so a missing trusted publisher fails loudly instead of
+          # falling back to a token. Only `npm publish` runs; never --provenance (npm
+          # adds provenance by itself for a public repository and refuses it for a
+          # private one).
+          # auth-mode token: NODE_AUTH_TOKEN (the NPM_TOKEN secret) through a throwaway
+          # userconfig; may also move dist-tags (ACTION=dist-tag, EXTRA_TAG).
+          registry="https://registry.npmjs.org/"
+          # Pinned npm: trusted publishing needs npm >= 11.5.1 (Node 24 bundles an older
+          # 11.x); a global install is avoided.
+          npm_cli() { npx --yes npm@11.21.3 "$@"; }
+
+          case "$AUTH_MODE" in
+            oidc | token) ;;
+            *) echo "::error::auth-mode must be 'oidc' or 'token', not '${AUTH_MODE}'"; exit 1 ;;
+          esac
+          case "$ACTION" in
+            publish | dist-tag) ;;
+            *) echo "::error::unknown publish action '${ACTION}'"; exit 1 ;;
+          esac
+          case "$ACCESS" in
+            public | restricted) ;;
+            *) echo "::error::access must be 'public' or 'restricted', not '${ACCESS}'"; exit 1 ;;
+          esac
+
+          # CANDIDATES (BOFF-7907): one "version integrity" line per tarball, the build's
+          # version first. When the build allocated the version automatically it also
+          # packed the next few patches, because npm lists a new version only after it
+          # has processed it (about 20 minutes) and a back-to-back merge can pick a
+          # version npm already holds. Without CANDIDATES there is one: the build's.
+          candidates=()
+          while IFS= read -r line; do
+            [ -n "$line" ] && candidates+=("$line")
+          done <<< "${CANDIDATES:-${RELEASE_VERSION} ${EXPECTED_INTEGRITY}}"
+          if [ "${candidates[0]}" != "${RELEASE_VERSION} ${EXPECTED_INTEGRITY}" ]; then
+            echo "::error::the first publish candidate (${candidates[0]}) is not the build's ${RELEASE_VERSION} ${EXPECTED_INTEGRITY}"
+            exit 1
+          fi
+
+          shopt -s nullglob
+          tarballs=("$TARBALL_DIR"/*.tgz)
+          if [ "${#tarballs[@]}" -ne "${#candidates[@]}" ]; then
+            echo "::error::expected ${#candidates[@]} .tgz from the build job in ${TARBALL_DIR}, found ${#tarballs[@]}"
+            exit 1
+          fi
+          # Every tarball must be one the build job packed, for the package and version
+          # it was packed for, before anything is uploaded.
+          declare -A file_of=()
+          for f in "${tarballs[@]}"; do
+            file_of["sha512-$(openssl dgst -sha512 -binary "$f" | base64 | tr -d '\n')"]="$f"
+          done
+          manifest=""
+          for c in "${candidates[@]}"; do
+            version="${c%% *}"
+            integrity="${c#* }"
+            f="${file_of[$integrity]:-}"
+            if [ -z "$f" ]; then
+              echo "::error::the downloaded tarball is not the one the build job packed (${integrity}) for ${version}"
+              exit 1
+            fi
+            m=$(tar -xzOf "$f" package/package.json)
+            packed="$(jq -r '.name' <<< "$m")@$(jq -r '.version' <<< "$m")"
+            if [ "$packed" != "${PACKAGE_NAME}@${version}" ]; then
+              echo "::error::the tarball holds ${packed}, not ${PACKAGE_NAME}@${version}"
+              exit 1
+            fi
+            [ -n "$manifest" ] || manifest="$m"
+          done
+          tgz="${file_of[$EXPECTED_INTEGRITY]}"
+
+          # A throwaway userconfig: no ~/.npmrc and no setup-node registry-url token can
+          # take part in this publish.
+          userconfig="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/publish-npmrc.XXXXXX")"
+          trap 'rm -f "$userconfig"' EXIT
+          args=(--tag "$PUBLISH_TAG" --access "$ACCESS" --ignore-scripts --registry "$registry" --userconfig "$userconfig")
+
+          if [ "$AUTH_MODE" = "oidc" ]; then
+            unset NODE_AUTH_TOKEN NPM_TOKEN NPM_CONFIG_TOKEN npm_config_token
+            if [ "$ACTION" != "publish" ] || [ -n "${EXTRA_TAG:-}" ]; then
+              echo "::error::trusted publishing only runs npm publish; a dist-tag change needs auth-mode token"
+              exit 1
+            fi
+            if [ "${PROVENANCE:-false}" = "true" ]; then
+              echo "::warning::the provenance input is ignored under trusted publishing: npm generates provenance by itself for a public repository and refuses it for a private one"
+            fi
+            # npm matches repository.url of the packed package.json against the
+            # repository in the OIDC token.
+            repo_url=$(jq -r 'if (.repository | type) == "object" then .repository.url // "" else .repository // "" end' <<< "$manifest")
+            normalized=$(sed -E -e 's#^git\+##' -e 's#^(git|ssh)://git@github\.com/#https://github.com/#' -e 's#\.git$##' -e 's#/$##' <<< "$repo_url")
+            expected="https://github.com/${GITHUB_REPOSITORY}"
+            if [ "${normalized,,}" != "${expected,,}" ]; then
+              message="package.json repository.url is '${repo_url}'; npm trusted publishing needs \"repository\": {\"type\": \"git\", \"url\": \"git+${expected}.git\"}"
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "::warning::${message}"
+              else
+                echo "::error::${message}"
+                exit 1
+              fi
+            elif [ "$normalized" != "$expected" ]; then
+              echo "::warning::package.json repository.url '${repo_url}' differs from ${expected} in letter case; npm may compare it exactly"
+            fi
+            if [ "$DRY_RUN" != "true" ] && [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+              echo "::error::no OIDC token is available: the calling job must grant 'id-token: write' (and 'contents: read')"
+              exit 1
+            fi
+          else
+            if [ "$DRY_RUN" != "true" ] && [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+              echo "::error::auth-mode token needs the NPM_TOKEN secret (secrets: inherit, or pass NPM_TOKEN)"
+              exit 1
+            fi
+            # npm expands ${NODE_AUTH_TOKEN} itself, so the file never holds the secret.
+            # shellcheck disable=SC2016
+            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$userconfig"
+            if [ "${PROVENANCE:-false}" = "true" ]; then args+=(--provenance); fi
+          fi
+
+          out="${GITHUB_OUTPUT:-/dev/null}"
+          published="$RELEASE_VERSION"
+
+          dist_tag_add() {
+            local tag="$1" attempt
+            for attempt in 1 2 3 4 5 6; do
+              if npm_cli dist-tag add "${PACKAGE_NAME}@${published}" "$tag" --registry "$registry" --userconfig "$userconfig"; then
+                echo "Moved ${tag} to ${PACKAGE_NAME}@${published}"
+                return 0
+              fi
+              if [ "$attempt" -lt 6 ]; then
+                echo "npm dist-tag add failed (attempt ${attempt}/6); retrying in ${DIST_TAG_RETRY_SECONDS:-20}s"
+                sleep "${DIST_TAG_RETRY_SECONDS:-20}"
+              fi
+            done
+            echo "::error::could not move ${tag} to ${PACKAGE_NAME}@${published}"
+            return 1
+          }
+
+          if [ "$ACTION" = "dist-tag" ] && [ "${#candidates[@]}" -ne 1 ]; then
+            echo "::error::a dist-tag move takes exactly one version, not ${#candidates[@]} candidates"
+            exit 1
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            if [ "$ACTION" = "dist-tag" ]; then
+              echo "dry run: would run npm dist-tag add ${PACKAGE_NAME}@${RELEASE_VERSION} ${PUBLISH_TAG}"
+            else
+              npm_cli publish "$tgz" "${args[@]}" --dry-run
+            fi
+            {
+              echo "version=${RELEASE_VERSION}"
+              echo "integrity=${EXPECTED_INTEGRITY}"
+            } >> "$out"
+            exit 0
+          fi
+
+          if [ "$ACTION" = "dist-tag" ]; then
+            dist_tag_add "$PUBLISH_TAG"
+            {
+              echo "version=${RELEASE_VERSION}"
+              echo "integrity=${EXPECTED_INTEGRITY}"
+            } >> "$out"
+            exit 0
+          fi
+
+          # One upload per candidate, in order. The next candidate is tried only when npm
+          # refused this one because it already holds this exact version: then nothing
+          # was written. Any other failure (auth, network, a 409 for another reason, a
+          # response that never came) stops here, so a version is never uploaded twice.
+          log="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/publish-log.XXXXXX")"
+          n="${#candidates[@]}"
+          for ((i = 0; i < n; i++)); do
+            published="${candidates[$i]%% *}"
+            integrity="${candidates[$i]#* }"
+            tgz="${file_of[$integrity]}"
+            status=0
+            npm_cli publish "$tgz" "${args[@]}" > "$log" 2>&1 || status=$?
+            cat "$log"
+            if [ "$status" -eq 0 ]; then
+              break
+            fi
+            if grep -qiE 'cannot publish over (the )?previously (staged|published) version' "$log" \
+              && grep -qE "(^|[^0-9.])${published//./\\.}([^0-9.]|\\.([^0-9]|$)|$)" "$log"; then
+              if [ $((i + 1)) -lt "$n" ]; then
+                echo "::notice::npm already holds ${PACKAGE_NAME}@${published} (its version listing lags behind publishes); trying ${candidates[$((i + 1))]%% *}"
+                continue
+              fi
+              echo "::error::npm already holds ${PACKAGE_NAME}@${published}, the last of ${n} candidate version(s), and npm never replaces a version. Re-run the workflow once npm lists the versions it holds, so the build computes a free one"
+            elif grep -qiE 'previously (staged|published)|cannot publish over|E409' "$log"; then
+              echo "::error::npm refused ${PACKAGE_NAME}@${published} with a conflict that does not name this version as already published; nothing else is uploaded. Check the registry before re-running"
+            elif [ "$AUTH_MODE" = "oidc" ]; then
+              caller="${GITHUB_WORKFLOW_REF%@*}"
+              echo "::error::npm trusted publishing refused ${PACKAGE_NAME}. Check its trusted publisher on npmjs.com: repository ${GITHUB_REPOSITORY}, workflow file ${caller##*/} (npm trust github ${PACKAGE_NAME} --file ${caller##*/} --repo ${GITHUB_REPOSITORY} --allow-publish). A package that was never published needs its first publish by hand."
+            fi
+            exit "$status"
+          done
+          {
+            echo "version=${published}"
+            echo "integrity=${integrity}"
+          } >> "$out"
+          echo "Published ${PACKAGE_NAME}@${published} under ${PUBLISH_TAG} (${AUTH_MODE})"
+          if [ -n "${EXTRA_TAG:-}" ]; then
+            dist_tag_add "$EXTRA_TAG"
+          fi
