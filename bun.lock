@@ -10,10 +10,10 @@
         "ollama": "0.6.4",
       },
       "devDependencies": {
-        "@burdenoff/toolchain": "2026.1107.14",
-        "@types/bun": "^1.4.4",
+        "@burdenoff/toolchain": "2026.1224.6",
+        "@types/bun": "^1.5.0",
         "eslint": "^9.39.5",
-        "knip": "^6.44.1",
+        "knip": "^6.49.0",
         "rimraf": "^6.1.4",
         "typescript": "6.0.3",
       },
@@ -78,7 +78,7 @@
 
     "@borewit/text-codec": ["@borewit/text-codec@0.2.3", "", {}, "sha512-49CycTz1aAZmvFcwkeFyhud1HUmRIB5Tabf7ALV+VA4Iu85MTfz2cUwzPagMFAdVBvrWdkCxG67I30tUwwpKsw=="],
 
-    "@burdenoff/toolchain": ["@burdenoff/toolchain@2026.1107.14", "", { "dependencies": { "@eslint/js": "9.39.5", "eslint-plugin-eslint-comments": "3.2.0", "eslint-plugin-import": "2.32.0", "eslint-plugin-react": "7.37.5", "eslint-plugin-react-hooks": "7.1.1", "eslint-plugin-security": "3.0.1", "eslint-plugin-sonarjs": "4.2.2", "globals": "17.3.0", "typescript-eslint": "8.72.1" }, "peerDependencies": { "@happy-dom/global-registrator": ">=15.0.0", "eslint": "^9.39.0", "typescript": ">=5.9.3 <6.1.0" }, "optionalPeers": ["@happy-dom/global-registrator", "eslint", "typescript"], "bin": { "boff": "dist/cli.js" } }, "sha512-XnR+oFXh/ifjifGNp+ORXsel3Dmhnq/3FWPcl4MB8UIe0ZK7xrjs9P7vsl5OWdRTmJCW5kmka4+gY9jSliXd1w=="],
+    "@burdenoff/toolchain": ["@burdenoff/toolchain@2026.1224.6", "", { "dependencies": { "@eslint/js": "9.39.5", "eslint-plugin-eslint-comments": "3.2.0", "eslint-plugin-import": "2.32.0", "eslint-plugin-react": "7.37.5", "eslint-plugin-react-hooks": "7.1.1", "eslint-plugin-react-refresh": "0.5.8", "eslint-plugin-security": "3.0.1", "eslint-plugin-sonarjs": "4.2.2", "globals": "17.3.0", "typescript-eslint": "8.72.1" }, "peerDependencies": { "@happy-dom/global-registrator": ">=15.0.0", "@testing-library/jest-dom": ">=6.0.0", "@testing-library/react": ">=14.0.0", "eslint": "^9.39.0", "typescript": ">=5.9.3 <6.1.0" }, "optionalPeers": ["@happy-dom/global-registrator", "@testing-library/jest-dom", "@testing-library/react", "eslint", "typescript"], "bin": { "boff": "dist/cli.js" } }, "sha512-apEhb3YKAOfMofuSmPMoLi8dacfFJpB0gGQc0NPS9xvUhdxMtbpwZoT8aC3UKxiJmla3gSw3zOZHWyz9QKzZSw=="],
 
     "@emnapi/core": ["@emnapi/core@2.0.0-beta.3", "", { "dependencies": { "@emnapi/wasi-threads": "2.2.0", "tslib": "^2.4.0" } }, "sha512-KA+gOBtbifRATmUa/Gpf5C2B2EJ0r4brHUT3XSgACeHREcuiObXH56xd+B3fFsEFbUT04VBEe6MuZiCtMp0tQg=="],
 
@@ -377,6 +377,8 @@
     "eslint-plugin-react": ["eslint-plugin-react@7.37.5", "", { "dependencies": { "array-includes": "^3.1.8", "array.prototype.findlast": "^1.2.5", "array.prototype.flatmap": "^1.3.3", "array.prototype.tosorted": "^1.1.4", "doctrine": "^2.1.0", "es-iterator-helpers": "^1.2.1", "estraverse": "^5.3.0", "hasown": "^2.0.2", "jsx-ast-utils": "^2.4.1 || ^3.0.0", "minimatch": "^3.1.2", "object.entries": "^1.1.9", "object.fromentries": "^2.0.8", "object.values": "^1.2.1", "prop-types": "^15.8.1", "resolve": "^2.0.0-next.5", "semver": "^6.3.1", "string.prototype.matchall": "^4.0.12", "string.prototype.repeat": "^1.0.0" }, "peerDependencies": { "eslint": "^3 || ^4 || ^5 || ^6 || ^7 || ^8 || ^9.7" } }, "sha512-Qteup0SqU15kdocexFNAJMvCJEfa2xUKNV4CC1xsVMrIIqEy3SQ/rqyxCWNzfrd3/ldy6HMlD2e0JDVpDg2qIA=="],
 
     "eslint-plugin-react-hooks": ["eslint-plugin-react-hooks@7.1.1", "", { "dependencies": { "@babel/core": "^7.24.4", "@babel/parser": "^7.24.4", "hermes-parser": "^0.25.1", "zod": "^3.25.0 || ^4.0.0", "zod-validation-error": "^3.5.0 || ^4.0.0" }, "peerDependencies": { "eslint": "^3.0.0 || ^4.0.0 || ^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0-0 || ^9.0.0 || ^10.0.0" } }, "sha512-f2I7Gw6JbvCexzIInuSbZpfdQ44D7iqdWX01FKLvrPgqxoE7oMj8clOfto8U6vYiz4yd5oKu39rRSVOe1zRu0g=="],
+
+    "eslint-plugin-react-refresh": ["eslint-plugin-react-refresh@0.5.8", "", { "peerDependencies": { "eslint": "^9 || ^10" } }, "sha512-VYgz1iCC5LxeAd6YRz5ATfg8WKrNb1ulHMpCe4pQpn3CS9DiYpZi5wcag73O8iChLhrl/CmlGMmzA6eXZ2cX4Q=="],
 
     "eslint-plugin-security": ["eslint-plugin-security@3.0.1", "", { "dependencies": { "safe-regex": "^2.1.1" } }, "sha512-XjVGBhtDZJfyuhIxnQ/WMm385RbX3DBu7H1J7HNNhmB2tnGxMeqVSnYv79oAj992ayvIBZghsymwkYFS6cGH4Q=="],
 
