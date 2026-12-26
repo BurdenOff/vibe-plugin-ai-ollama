@@ -10,7 +10,7 @@
         "ollama": "0.6.4",
       },
       "devDependencies": {
-        "@burdenoff/toolchain": "2026.1224.6",
+        "@burdenoff/toolchain": "2026.1226.2",
         "@types/bun": "^1.5.0",
         "eslint": "^9.39.5",
         "knip": "^6.49.0",
@@ -78,7 +78,7 @@
 
     "@borewit/text-codec": ["@borewit/text-codec@0.2.3", "", {}, "sha512-49CycTz1aAZmvFcwkeFyhud1HUmRIB5Tabf7ALV+VA4Iu85MTfz2cUwzPagMFAdVBvrWdkCxG67I30tUwwpKsw=="],
 
-    "@burdenoff/toolchain": ["@burdenoff/toolchain@2026.1224.6", "", { "dependencies": { "@eslint/js": "9.39.5", "eslint-plugin-eslint-comments": "3.2.0", "eslint-plugin-import": "2.32.0", "eslint-plugin-react": "7.37.5", "eslint-plugin-react-hooks": "7.1.1", "eslint-plugin-react-refresh": "0.5.8", "eslint-plugin-security": "3.0.1", "eslint-plugin-sonarjs": "4.2.2", "globals": "17.3.0", "typescript-eslint": "8.72.1" }, "peerDependencies": { "@happy-dom/global-registrator": ">=15.0.0", "@testing-library/jest-dom": ">=6.0.0", "@testing-library/react": ">=14.0.0", "eslint": "^9.39.0", "typescript": ">=5.9.3 <6.1.0" }, "optionalPeers": ["@happy-dom/global-registrator", "@testing-library/jest-dom", "@testing-library/react", "eslint", "typescript"], "bin": { "boff": "dist/cli.js" } }, "sha512-apEhb3YKAOfMofuSmPMoLi8dacfFJpB0gGQc0NPS9xvUhdxMtbpwZoT8aC3UKxiJmla3gSw3zOZHWyz9QKzZSw=="],
+    "@burdenoff/toolchain": ["@burdenoff/toolchain@2026.1226.2", "", { "dependencies": { "@eslint/js": "9.39.5", "eslint-plugin-eslint-comments": "3.2.0", "eslint-plugin-import": "2.32.0", "eslint-plugin-react": "7.37.5", "eslint-plugin-react-hooks": "7.1.1", "eslint-plugin-react-refresh": "0.5.8", "eslint-plugin-security": "3.0.1", "eslint-plugin-sonarjs": "4.2.2", "globals": "17.3.0", "graphql": "16.12.0", "typescript-eslint": "8.72.1" }, "peerDependencies": { "@happy-dom/global-registrator": ">=15.0.0", "@testing-library/jest-dom": ">=6.0.0", "@testing-library/react": ">=14.0.0", "eslint": "^9.39.0", "typescript": ">=5.9.3 <6.1.0" }, "optionalPeers": ["@happy-dom/global-registrator", "@testing-library/jest-dom", "@testing-library/react", "eslint", "typescript"], "bin": { "boff": "dist/cli.js" } }, "sha512-Otn0SFAAf5AUcDScEYmJcvmlmmFvjX/vgEMAtyjcX/4i/c+srpEan3sJIu39ovd68soXWMlsV03QvLX73gaFXw=="],
 
     "@emnapi/core": ["@emnapi/core@2.0.0-beta.3", "", { "dependencies": { "@emnapi/wasi-threads": "2.2.0", "tslib": "^2.4.0" } }, "sha512-KA+gOBtbifRATmUa/Gpf5C2B2EJ0r4brHUT3XSgACeHREcuiObXH56xd+B3fFsEFbUT04VBEe6MuZiCtMp0tQg=="],
 
@@ -457,6 +457,8 @@
     "globster": ["globster@1.0.2", "", { "dependencies": { "picomatch": "^4.0.7" } }, "sha512-v8H9jN8c5LfRsefPOHfLctPjjH1+HpsdF+p0GrhuCC7Nnk/Ha51m1+xto9oB172tWyVyQB/1AzucWwVXW7FTwA=="],
 
     "gopd": ["gopd@1.2.0", "", {}, "sha512-ZUKRh6/kUFoAiTAtTYPZJ3hw9wNxx+BIBOijnlG9PnrJsCcSjs1wyyD6vJpaYtgnzDrKYRSqf3OO6Rfa93xsRg=="],
+
+    "graphql": ["graphql@16.12.0", "", {}, "sha512-DKKrynuQRne0PNpEbzuEdHlYOMksHSUI8Zc9Unei5gTsMNA2/vMpoMz/yKba50pejK56qj98qM0SjYxAKi13gQ=="],
 
     "has-bigints": ["has-bigints@1.1.0", "", {}, "sha512-R3pbpkcIqv2Pm3dUwgjclDRVmWpTJW2DcMzcIhEXEx1oh/CEMObMm3KLmRJOdvhM7o4uQBnwr8pzRK2sJWIqfg=="],
 
