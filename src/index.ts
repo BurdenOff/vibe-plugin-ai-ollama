@@ -390,6 +390,68 @@ interface OllamaConnection {
 }
 type OllamaConnectionResolver = () => Promise<OllamaConnection>;
 
+/**
+ * A host for messages: any user name, password or token written into
+ * OLLAMA_HOST (`https://user:secret@proxy`) and any query string are left
+ * out, so an error text or health message never shows a credential.
+ */
+export function displayOllamaHost(host: string): string {
+  // Without "scheme://" the URL parser would read "user:pw@host" as a scheme.
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(host)) {
+    return host.replace(/^[^@/]*@/, "").replace(/[?#].*$/, "");
+  }
+  try {
+    const url = new URL(host);
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString().replace(/\/$/, "");
+  } catch {
+    // Not a URL (for example "localhost:11434"): drop anything up to an "@".
+    return host.replace(/^[^@/]*@/, "").replace(/[?#].*$/, "");
+  }
+}
+
+/**
+ * The ollama client throws a refused request with the server's bare text, so
+ * the app showed "Error: Unauthorized" for a wrong Ollama Cloud key. Name the
+ * cause, the host and the next step (BOFF-25808); other errors pass through.
+ */
+export function describeOllamaError(
+  err: unknown,
+  host: string,
+  model: string,
+): unknown {
+  const status =
+    err !== null &&
+    typeof err === "object" &&
+    typeof (err as { status_code?: unknown }).status_code === "number"
+      ? (err as { status_code: number }).status_code
+      : undefined;
+  const raw = err instanceof Error ? err.message : String(err);
+  const cloud = /ollama\.com/i.test(host);
+  host = displayOllamaHost(host);
+  let text: string | undefined;
+  if (
+    status === 401 ||
+    status === 403 ||
+    /^(unauthorized|forbidden)$/i.test(raw.trim())
+  ) {
+    text = cloud
+      ? `Ollama Cloud refused the API key (${status ?? 401}: ${raw}). Next step: give the agent a valid OLLAMA_API_KEY from https://ollama.com/settings/keys, then send the message again.`
+      : `The Ollama server at ${host} refused the request (${status ?? 401}: ${raw}). Next step: check OLLAMA_HOST and any API key or proxy in front of that server.`;
+  } else if (status === 404 && /not found/i.test(raw)) {
+    text = cloud
+      ? `Ollama Cloud has no model "${model}" (404: ${raw}). Next step: pick another model.`
+      : `The Ollama server at ${host} has no model "${model}" (404: ${raw}). Next step: run \`ollama pull ${model}\` on that machine, or pick another model.`;
+  }
+  if (!text) return err;
+  const described = new Error(text, { cause: err });
+  described.name = "OllamaRequestError";
+  return described;
+}
+
 class OllamaSdkAdapter implements ProviderAdapter {
   readonly mode: ProviderMode = "sdk";
   private client: OllamaClient | null = null;
@@ -499,12 +561,17 @@ class OllamaSdkAdapter implements ProviderAdapter {
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
 
-    const response = await client.chat({
-      model,
-      messages: this.buildMessages(prompt, config),
-      stream: false,
-      options: this.buildOptions(config),
-    });
+    let response: OllamaChatResponse;
+    try {
+      response = await client.chat({
+        model,
+        messages: this.buildMessages(prompt, config),
+        stream: false,
+        options: this.buildOptions(config),
+      });
+    } catch (err) {
+      throw describeOllamaError(err, this.clientHost ?? "", model);
+    }
 
     const durationMs = Date.now() - startTime;
 
@@ -541,12 +608,23 @@ class OllamaSdkAdapter implements ProviderAdapter {
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
 
-    const stream = await client.chat({
-      model,
-      messages: this.buildMessages(prompt, config),
-      stream: true,
-      options: this.buildOptions(config),
-    });
+    let stream: OllamaChatStream;
+    try {
+      stream = await client.chat({
+        model,
+        messages: this.buildMessages(prompt, config),
+        stream: true,
+        options: this.buildOptions(config),
+      });
+    } catch (err) {
+      const described = describeOllamaError(err, this.clientHost ?? "", model);
+      onChunk({
+        type: "error",
+        content:
+          described instanceof Error ? described.message : "stream error",
+      });
+      throw described;
+    }
 
     if (signal) {
       const onAbort = () => {
@@ -578,9 +656,11 @@ class OllamaSdkAdapter implements ProviderAdapter {
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "stream error";
+      const described = describeOllamaError(err, this.clientHost ?? "", model);
+      const msg =
+        described instanceof Error ? described.message : "stream error";
       onChunk({ type: "error", content: msg });
-      throw err;
+      throw described;
     }
 
     const durationMs = Date.now() - startTime;
@@ -600,7 +680,9 @@ class OllamaSdkAdapter implements ProviderAdapter {
     try {
       const client = await this.getClient();
       await client.list();
-      const host = this.clientHost ?? "(unknown)";
+      const host = this.clientHost
+        ? displayOllamaHost(this.clientHost)
+        : "(unknown)";
       return {
         ok: true,
         message: `${DISPLAY_NAME} SDK ready (host: ${host}${

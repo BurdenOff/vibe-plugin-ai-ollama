@@ -33,6 +33,15 @@ mock.module("ollama", () => {
         model: string;
         messages: { role: string; content: string }[];
       }) => {
+        if (params.model === "refused-key") {
+          // What the ollama client throws for a wrong key (ResponseError).
+          return Promise.reject(
+            Object.assign(new Error("Unauthorized"), {
+              status_code: 401,
+              name: "ResponseError",
+            }),
+          );
+        }
         if (params.stream) {
           // Return an async iterable simulating streamed chunks
           const stream = {
@@ -67,7 +76,8 @@ mock.module("ollama", () => {
   return { Ollama: MockOllama, default: MockOllama };
 });
 
-const { createPlugin } = await import("../index.js");
+const { createPlugin, describeOllamaError, displayOllamaHost } =
+  await import("../index.js");
 const vibePlugin = createPlugin({ name: "test", dataDir: "/tmp" });
 
 // Extract the provider from the plugin
@@ -197,6 +207,83 @@ describe("OllamaProvider", () => {
   });
 
   // ── sendPrompt ──────────────────────────────────────────────────
+
+  describe("refused request (BOFF-25808)", () => {
+    it("names the cause, the host and the next step instead of 'Unauthorized'", async () => {
+      const session = await provider.createSession({
+        ...sessionConfig,
+        model: "refused-key",
+        providerConfig: { sessionId: `refused-${Date.now()}` },
+      });
+      const err = await provider
+        .sendPrompt(session.id, "hi")
+        .catch((e: unknown) => e);
+      const msg = (err as Error).message;
+      expect(msg).toContain(
+        "http://localhost:11434 refused the request (401: Unauthorized)",
+      );
+      expect(msg).toContain("Next step");
+      expect(msg).not.toContain("test-key-123");
+    });
+
+    it("streams the same message as an error chunk", async () => {
+      const session = await provider.createSession({
+        ...sessionConfig,
+        model: "refused-key",
+        providerConfig: { sessionId: `refused-stream-${Date.now()}` },
+      });
+      const chunks: { type: string; content: string }[] = [];
+      await expect(
+        provider.streamPrompt!(session.id, "hi", undefined, (c) =>
+          chunks.push(c),
+        ),
+      ).rejects.toThrow(/refused the request/);
+      expect(
+        chunks.some((c) => c.type === "error" && /Next step/.test(c.content)),
+      ).toBe(true);
+    });
+
+    it("tells an Ollama Cloud user to fix OLLAMA_API_KEY, and explains a missing model", () => {
+      const cloud = describeOllamaError(
+        Object.assign(new Error("Unauthorized"), { status_code: 401 }),
+        "https://ollama.com",
+        "gpt-oss:20b",
+      ) as Error;
+      expect(cloud.message).toContain(
+        "Ollama Cloud refused the API key (401: Unauthorized)",
+      );
+      expect(cloud.message).toContain("OLLAMA_API_KEY");
+      const missing = describeOllamaError(
+        Object.assign(
+          new Error('model "llama9" not found, try pulling it first'),
+          {
+            status_code: 404,
+          },
+        ),
+        "http://localhost:11434",
+        "llama9",
+      ) as Error;
+      expect(missing.message).toContain("ollama pull llama9");
+      const proxied = describeOllamaError(
+        Object.assign(new Error("Forbidden"), { status_code: 403 }),
+        "https://user:s3cret-token@proxy.example.com:8443/?key=abc",
+        "x",
+      ) as Error;
+      expect(proxied.message).toContain("https://proxy.example.com:8443");
+      expect(proxied.message).not.toContain("s3cret-token");
+      expect(proxied.message).not.toContain("abc");
+      expect(displayOllamaHost("user:pw@localhost:11434")).toBe(
+        "localhost:11434",
+      );
+      expect(displayOllamaHost("http://localhost:11434")).toBe(
+        "http://localhost:11434",
+      );
+      const other = new Error("fetch failed");
+      expect(describeOllamaError(other, "http://localhost:11434", "x")).toBe(
+        other,
+      );
+    });
+  });
 
   describe("sendPrompt", () => {
     it("sends prompt via SDK adapter and returns response", async () => {
