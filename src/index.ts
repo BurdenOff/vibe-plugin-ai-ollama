@@ -391,6 +391,29 @@ interface OllamaConnection {
 type OllamaConnectionResolver = () => Promise<OllamaConnection>;
 
 /**
+ * A host for messages: any user name, password or token written into
+ * OLLAMA_HOST (`https://user:secret@proxy`) and any query string are left
+ * out, so an error text or health message never shows a credential.
+ */
+export function displayOllamaHost(host: string): string {
+  // Without "scheme://" the URL parser would read "user:pw@host" as a scheme.
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(host)) {
+    return host.replace(/^[^@/]*@/, "").replace(/[?#].*$/, "");
+  }
+  try {
+    const url = new URL(host);
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString().replace(/\/$/, "");
+  } catch {
+    // Not a URL (for example "localhost:11434"): drop anything up to an "@".
+    return host.replace(/^[^@/]*@/, "").replace(/[?#].*$/, "");
+  }
+}
+
+/**
  * The ollama client throws a refused request with the server's bare text, so
  * the app showed "Error: Unauthorized" for a wrong Ollama Cloud key. Name the
  * cause, the host and the next step (BOFF-25808); other errors pass through.
@@ -408,6 +431,7 @@ export function describeOllamaError(
       : undefined;
   const raw = err instanceof Error ? err.message : String(err);
   const cloud = /ollama\.com/i.test(host);
+  host = displayOllamaHost(host);
   let text: string | undefined;
   if (
     status === 401 ||
@@ -656,7 +680,9 @@ class OllamaSdkAdapter implements ProviderAdapter {
     try {
       const client = await this.getClient();
       await client.list();
-      const host = this.clientHost ?? "(unknown)";
+      const host = this.clientHost
+        ? displayOllamaHost(this.clientHost)
+        : "(unknown)";
       return {
         ok: true,
         message: `${DISPLAY_NAME} SDK ready (host: ${host}${

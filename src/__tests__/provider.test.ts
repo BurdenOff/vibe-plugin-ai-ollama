@@ -76,7 +76,8 @@ mock.module("ollama", () => {
   return { Ollama: MockOllama, default: MockOllama };
 });
 
-const { createPlugin, describeOllamaError } = await import("../index.js");
+const { createPlugin, describeOllamaError, displayOllamaHost } =
+  await import("../index.js");
 const vibePlugin = createPlugin({ name: "test", dataDir: "/tmp" });
 
 // Extract the provider from the plugin
@@ -263,6 +264,20 @@ describe("OllamaProvider", () => {
         "llama9",
       ) as Error;
       expect(missing.message).toContain("ollama pull llama9");
+      const proxied = describeOllamaError(
+        Object.assign(new Error("Forbidden"), { status_code: 403 }),
+        "https://user:s3cret-token@proxy.example.com:8443/?key=abc",
+        "x",
+      ) as Error;
+      expect(proxied.message).toContain("https://proxy.example.com:8443");
+      expect(proxied.message).not.toContain("s3cret-token");
+      expect(proxied.message).not.toContain("abc");
+      expect(displayOllamaHost("user:pw@localhost:11434")).toBe(
+        "localhost:11434",
+      );
+      expect(displayOllamaHost("http://localhost:11434")).toBe(
+        "http://localhost:11434",
+      );
       const other = new Error("fetch failed");
       expect(describeOllamaError(other, "http://localhost:11434", "x")).toBe(
         other,
