@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 type FetchLike = (
-  input: RequestInfo | URL,
+  input: string | URL | Request,
   init?: RequestInit,
 ) => Promise<Response>;
 
@@ -55,9 +55,12 @@ mock.module("ollama", () => {
       return {
         abort: () => own.abort(),
         async *[Symbol.asyncIterator]() {
+          const decoder = new TextDecoder();
           for (;;) {
-            const { done } = await reader.read();
+            const { done, value } = await reader.read();
             if (done) return;
+            // One NDJSON part per chunk is enough for this stand-in.
+            yield JSON.parse(decoder.decode(value)) as unknown;
           }
         },
       };

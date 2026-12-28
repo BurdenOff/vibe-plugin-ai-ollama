@@ -418,7 +418,10 @@ interface OllamaClient {
 type OllamaConstructor = new (opts: {
   host?: string;
   headers?: Record<string, string>;
-  fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  fetch?: (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ) => Promise<Response>;
 }) => OllamaClient;
 
 interface OllamaConnection {
