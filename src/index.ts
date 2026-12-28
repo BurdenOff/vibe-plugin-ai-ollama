@@ -328,6 +328,37 @@ const OLLAMA_FALLBACK_MODELS: AIModelInfo[] = [
   },
 ];
 
+// ── Cancelling requests ─────────────────────────────────────────────────
+
+/** The error of a request that was stopped (Stop, a deleted session, a stopped plugin). */
+const REQUEST_CANCELLED = "Request cancelled";
+
+/** How long `ollama run` gets to exit after SIGTERM before SIGKILL. */
+export const KILL_GRACE_MS = 5_000;
+
+/**
+ * Stop the process when `signal` aborts: SIGTERM, then SIGKILL after
+ * `KILL_GRACE_MS`. Returns the function that removes the listener once the
+ * process has ended (BOFF-36286).
+ */
+function stopProcessOnAbort(
+  proc: { kill(signal?: NodeJS.Signals | number): void },
+  signal: AbortSignal | undefined,
+): () => void {
+  if (!signal) return () => {};
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const onAbort = (): void => {
+    proc.kill("SIGTERM");
+    killTimer ??= setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  return () => {
+    signal.removeEventListener("abort", onAbort);
+    if (killTimer) clearTimeout(killTimer);
+  };
+}
+
 // ── SDK Adapter ─────────────────────────────────────────────────────────
 
 /**
@@ -383,6 +414,15 @@ interface OllamaClient {
     options?: Record<string, unknown>;
   }): Promise<OllamaChatStream>;
 }
+
+type OllamaConstructor = new (opts: {
+  host?: string;
+  headers?: Record<string, string>;
+  fetch?: (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ) => Promise<Response>;
+}) => OllamaClient;
 
 interface OllamaConnection {
   host: string;
@@ -455,6 +495,7 @@ export function describeOllamaError(
 class OllamaSdkAdapter implements ProviderAdapter {
   readonly mode: ProviderMode = "sdk";
   private client: OllamaClient | null = null;
+  private clientCtor: OllamaConstructor | null = null;
   private clientHost: string | null = null;
   private clientApiKey: string | undefined;
   private resolveConnection: OllamaConnectionResolver;
@@ -483,10 +524,7 @@ class OllamaSdkAdapter implements ProviderAdapter {
     }
 
     const m = mod as {
-      Ollama?: new (opts: {
-        host?: string;
-        headers?: Record<string, string>;
-      }) => OllamaClient;
+      Ollama?: OllamaConstructor;
       default?: unknown;
     };
     const OllamaCtor = m.Ollama;
@@ -501,9 +539,37 @@ class OllamaSdkAdapter implements ProviderAdapter {
       : undefined;
 
     this.client = new OllamaCtor({ host: conn.host, headers });
+    this.clientCtor = OllamaCtor;
     this.clientHost = conn.host;
     this.clientApiKey = conn.apiKey;
     return this.client;
+  }
+
+  /**
+   * A client for one request whose HTTP calls end when `signal` aborts.
+   * The ollama client cannot cancel a request that is not streamed, and a
+   * streamed one only through its own `abort()`; its `fetch` option lets
+   * every request of this client carry the request's signal instead, so
+   * Stop, a deleted session and a stopped plugin end the HTTP request in
+   * both cases (BOFF-36286).
+   */
+  private async requestClient(signal?: AbortSignal): Promise<OllamaClient> {
+    const shared = await this.getClient();
+    if (!signal || !this.clientCtor || !this.clientHost) return shared;
+    const headers: Record<string, string> | undefined = this.clientApiKey
+      ? { Authorization: `Bearer ${this.clientApiKey}` }
+      : undefined;
+    return new this.clientCtor({
+      host: this.clientHost,
+      headers,
+      fetch: (input, init) =>
+        fetch(input, {
+          ...init,
+          signal: init?.signal
+            ? AbortSignal.any([init.signal, signal])
+            : signal,
+        }),
+    });
   }
 
   async listModels(): Promise<AIModelInfo[]> {
@@ -557,7 +623,8 @@ class OllamaSdkAdapter implements ProviderAdapter {
     durationMs: number;
     metadata?: Record<string, unknown>;
   }> {
-    const client = await this.getClient();
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
+    const client = await this.requestClient(signal);
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
 
@@ -570,13 +637,14 @@ class OllamaSdkAdapter implements ProviderAdapter {
         options: this.buildOptions(config),
       });
     } catch (err) {
+      if (signal?.aborted) throw new Error(REQUEST_CANCELLED, { cause: err });
       throw describeOllamaError(err, this.clientHost ?? "", model);
     }
 
     const durationMs = Date.now() - startTime;
 
     if (signal?.aborted) {
-      throw new Error("Request aborted");
+      throw new Error(REQUEST_CANCELLED);
     }
 
     return {
@@ -604,7 +672,8 @@ class OllamaSdkAdapter implements ProviderAdapter {
     durationMs: number;
     metadata?: Record<string, unknown>;
   }> {
-    const client = await this.getClient();
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
+    const client = await this.requestClient(signal);
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
 
@@ -617,6 +686,7 @@ class OllamaSdkAdapter implements ProviderAdapter {
         options: this.buildOptions(config),
       });
     } catch (err) {
+      if (signal?.aborted) throw new Error(REQUEST_CANCELLED, { cause: err });
       const described = describeOllamaError(err, this.clientHost ?? "", model);
       onChunk({
         type: "error",
@@ -626,16 +696,14 @@ class OllamaSdkAdapter implements ProviderAdapter {
       throw described;
     }
 
-    if (signal) {
-      const onAbort = () => {
-        try {
-          stream.abort?.();
-        } catch {
-          // best-effort; ignore
-        }
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
+    const onAbort = () => {
+      try {
+        stream.abort?.();
+      } catch {
+        // best-effort; ignore
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     let content = "";
     let outputTokens = 0;
@@ -656,12 +724,16 @@ class OllamaSdkAdapter implements ProviderAdapter {
         }
       }
     } catch (err) {
+      if (signal?.aborted) throw new Error(REQUEST_CANCELLED, { cause: err });
       const described = describeOllamaError(err, this.clientHost ?? "", model);
       const msg =
         described instanceof Error ? described.message : "stream error";
       onChunk({ type: "error", content: msg });
       throw described;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
 
     const durationMs = Date.now() - startTime;
     onChunk({ type: "done", content: "" });
@@ -729,6 +801,7 @@ class OllamaCliAdapter implements ProviderAdapter {
   async sendPrompt(
     prompt: string,
     config: AISessionConfig,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     model: string;
@@ -737,6 +810,7 @@ class OllamaCliAdapter implements ProviderAdapter {
     durationMs: number;
     metadata?: Record<string, unknown>;
   }> {
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
 
@@ -757,9 +831,20 @@ class OllamaCliAdapter implements ProviderAdapter {
       timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
     });
 
-    const stdout = await new Response(proc.stdout).text();
-    const stderr = await new Response(proc.stderr).text();
-    const exitCode = await proc.exited;
+    const stopOnAbort = stopProcessOnAbort(proc, signal);
+    let stdout: string;
+    let stderr: string;
+    let exitCode: number;
+    try {
+      [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+    } finally {
+      stopOnAbort();
+    }
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     const durationMs = Date.now() - startTime;
 
     if (exitCode !== 0 && !stdout) {
@@ -787,6 +872,7 @@ class OllamaCliAdapter implements ProviderAdapter {
     prompt: string,
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     model: string;
@@ -795,6 +881,7 @@ class OllamaCliAdapter implements ProviderAdapter {
     durationMs: number;
     metadata?: Record<string, unknown>;
   }> {
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     // `ollama run` does stream tokens to stdout; we forward each decoded
     // chunk as a text event so the UI sees incremental output.
     const startTime = Date.now();
@@ -814,8 +901,11 @@ class OllamaCliAdapter implements ProviderAdapter {
       timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
     });
 
+    const stopOnAbort = stopProcessOnAbort(proc, signal);
     const decoder = new TextDecoder();
     let content = "";
+    const stderrText = new Response(proc.stderr).text();
+    let exitCode: number;
 
     try {
       for await (const piece of proc.stdout as ReadableStream<Uint8Array>) {
@@ -825,14 +915,18 @@ class OllamaCliAdapter implements ProviderAdapter {
           onChunk({ type: "text", content: text });
         }
       }
+      exitCode = await proc.exited;
     } catch (err) {
+      if (signal?.aborted) throw new Error(REQUEST_CANCELLED, { cause: err });
       const msg = err instanceof Error ? err.message : "cli stream error";
       onChunk({ type: "error", content: msg });
       throw err;
+    } finally {
+      stopOnAbort();
     }
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
 
-    const stderr = await new Response(proc.stderr).text();
-    const exitCode = await proc.exited;
+    const stderr = await stderrText;
     const durationMs = Date.now() - startTime;
 
     if (exitCode !== 0 && !content) {
@@ -936,6 +1030,13 @@ class OllamaProvider implements AIAgentProvider {
 
   /** Drops every per-profile reference so a stopped profile keeps nothing in memory. */
   dispose(): void {
+    // A request still running when the plugin stops or reloads is aborted:
+    // the HTTP request in SDK mode, the `ollama run` process in CLI mode
+    // (BOFF-36286).
+    for (const session of this.sessions.values()) {
+      session.abortController?.abort();
+      session.abortController = null;
+    }
     this.sessions.clear();
     this.cachedApiKey = undefined;
     this.cachedHost = undefined;
@@ -1146,7 +1247,10 @@ class OllamaProvider implements AIAgentProvider {
 
       throw err;
     } finally {
-      session.abortController = null;
+      // Only this request's controller: a newer request may own the field.
+      if (session.abortController === abortController) {
+        session.abortController = null;
+      }
     }
   }
 
@@ -1214,7 +1318,10 @@ class OllamaProvider implements AIAgentProvider {
 
       throw err;
     } finally {
-      session.abortController = null;
+      // Only this request's controller: a newer request may own the field.
+      if (session.abortController === abortController) {
+        session.abortController = null;
+      }
     }
   }
 

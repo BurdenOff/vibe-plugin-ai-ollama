@@ -35,6 +35,10 @@ Store them in the agent config (per profile) or the environment. The plugin talk
 
 The plugin sends plain chat prompts: attached files are added to the prompt as text, and it does not run tool calls.
 
+### Stopping a reply
+
+Stop in the app, deleting a session and stopping or reloading the plugin all end a reply that is still running: in SDK mode the HTTP request to the Ollama server is aborted (also for a reply that is not streamed), and in CLI mode the `ollama run` process gets SIGTERM, then SIGKILL after five seconds.
+
 ## Upstream
 
 - **Ollama** — <https://github.com/ollama/ollama>
