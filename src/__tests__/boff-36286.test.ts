@@ -37,7 +37,19 @@ mock.module("ollama", () => {
     list() {
       return Promise.resolve({ models: [] });
     }
-    async chat(params: { stream?: boolean }) {
+    async chat(params: { stream?: boolean; model?: string }) {
+      if (params.model === "buffered" && params.stream) {
+        // Five parts that arrived in one network read: the iterator yields
+        // them without waiting, also after the request was aborted.
+        return {
+          abort: () => {},
+          async *[Symbol.asyncIterator]() {
+            for (let i = 1; i <= 5; i++) {
+              yield { message: { content: `part ${i} ` }, done: i === 5 };
+            }
+          },
+        };
+      }
       const url = `${this.host}/api/chat`;
       const body = JSON.stringify(params);
       if (!params.stream) {
@@ -178,6 +190,27 @@ describe("SDK mode: stopping the plugin aborts the HTTP request (BOFF-36286)", (
     p.dispose();
     await h.aborted;
     expect(await reply).toBe("Request cancelled");
+  });
+
+  it("no text arrives after the plugin stopped, also from parts already read", async () => {
+    const p = provider("sdk");
+    const id = (
+      await p.createSession({
+        name: "t",
+        agentType: "ollama",
+        model: "buffered",
+      })
+    ).id;
+    const texts: string[] = [];
+    const reply = outcome(
+      p.streamPrompt(id, "story", undefined, (c) => {
+        if (c.type !== "text") return;
+        texts.push(c.content);
+        if (texts.length === 1) p.dispose();
+      }),
+    );
+    expect(await reply).toBe("Request cancelled");
+    expect(texts).toEqual(["part 1 "]);
   });
 
   it("Stop (cancelRequest) also ends a one-shot request", async () => {

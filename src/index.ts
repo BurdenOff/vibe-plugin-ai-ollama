@@ -712,6 +712,9 @@ class OllamaSdkAdapter implements ProviderAdapter {
 
     try {
       for await (const part of stream) {
+        // Parts already read when the request was stopped are not shown:
+        // no text arrives after Stop (BOFF-36286).
+        if (signal?.aborted) break;
         const piece = part.message?.content ?? "";
         if (piece) {
           content += piece;
@@ -909,6 +912,8 @@ class OllamaCliAdapter implements ProviderAdapter {
 
     try {
       for await (const piece of proc.stdout as ReadableStream<Uint8Array>) {
+        // Output already read when the run was stopped is not shown.
+        if (signal?.aborted) break;
         const text = decoder.decode(piece, { stream: true });
         if (text) {
           content += text;
