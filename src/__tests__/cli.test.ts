@@ -3,7 +3,13 @@
  * `ollama` executable on PATH so no real Ollama install is needed.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostServices } from "@vibecontrols/plugin-sdk";
@@ -16,8 +22,11 @@ const realOllama = Bun.which("ollama") !== null || process.platform === "win32";
 const FAKE = `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "ollama version is 0.0.0-fake"; exit 0; fi
 if [ "$1" = "run" ]; then
+  printf '%s\n' "$@" > "$(dirname "$0")/last-args"
+  if [ "$#" -gt 2 ]; then echo "prompt passed as an argument" >&2; exit 9; fi
   if [ "$2" = "broken" ]; then echo "model not found" >&2; exit 3; fi
-  printf 'host=%s key=%s model=%s prompt=%s' "$OLLAMA_HOST" "\${OLLAMA_API_KEY:-none}" "$2" "$3"
+  prompt=$(cat)
+  printf 'host=%s key=%s model=%s prompt=%s' "$OLLAMA_HOST" "\${OLLAMA_API_KEY:-none}" "$2" "$prompt"
   exit 0
 fi
 exit 1
@@ -113,6 +122,38 @@ describe.skipIf(realOllama)("Ollama CLI mode (fake binary)", () => {
     expect(reply.content).toContain("key=none");
     expect(chunks.some((c) => c.type === "text")).toBe(true);
     expect(chunks.at(-1)?.type).toBe("done");
+    await plugin.onServerStop?.(hs);
+  });
+
+  it("sends the prompt on stdin and never in the argument list (BOFF-36550)", async () => {
+    const { plugin, hs, ai } = await startPlugin("http://gpu.invalid:11434");
+    const session = await ai.createSession({
+      name: "cli-stdin",
+      agentType: "ollama",
+      model: "llama3.2",
+      workingDirectory: dir,
+    });
+    const secret = "private-words-7731";
+    const context = [
+      { id: "ctx-1", type: "selection", content: `--flag-like ${secret}` },
+    ];
+    const reply = await ai.sendPrompt(session.id, `first ${secret}`, context);
+    expect(reply.content).toContain(`prompt=first ${secret}`);
+    expect(reply.content).toContain(`--flag-like ${secret}`);
+    let args = readFileSync(join(dir, "last-args"), "utf8");
+    expect(args).toBe("run\nllama3.2\n");
+    expect(args).not.toContain(secret);
+
+    const streamed = await ai.streamPrompt!(
+      session.id,
+      `second ${secret}`,
+      context,
+      () => {},
+    );
+    expect(streamed.content).toContain(`prompt=second ${secret}`);
+    args = readFileSync(join(dir, "last-args"), "utf8");
+    expect(args).toBe("run\nllama3.2\n");
+    expect(args).not.toContain(secret);
     await plugin.onServerStop?.(hs);
   });
 
