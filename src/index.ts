@@ -95,6 +95,26 @@ export function permissionFlags(_mode: PermissionMode | undefined): string[] {
   return [];
 }
 
+/**
+ * Argument list of one `ollama run` call. It never holds the prompt: from the
+ * second message of a session on, the prompt carries the whole conversation
+ * context, and an argument is readable by every local user in the process
+ * list (`ps`, `/proc/<pid>/cmdline`) while the run lasts. The prompt goes on
+ * stdin instead (see promptStdin); `ollama run` reads stdin to its end when
+ * stdin is not a terminal and then answers without an interactive prompt.
+ */
+function cliRunArgs(model: string, mode: PermissionMode | undefined): string[] {
+  return ["run", model, ...permissionFlags(mode)];
+}
+
+/**
+ * The prompt as the complete stdin of `ollama run`. Bun writes the bytes and
+ * closes the pipe, which is the end-of-input that starts the answer.
+ */
+function promptStdin(prompt: string): Uint8Array {
+  return new TextEncoder().encode(prompt);
+}
+
 interface AISession {
   id: string;
   name: string;
@@ -817,16 +837,12 @@ class OllamaCliAdapter implements ProviderAdapter {
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
 
-    // `ollama run <model> <prompt>` prints the response to stdout and
-    // exits. (No streaming when prompt is passed positionally.)
-    const args = [
-      "run",
-      model,
-      prompt,
-      ...permissionFlags(config.permissionMode),
-    ];
+    // `ollama run <model>` reads the prompt from stdin when stdin is not a
+    // terminal, prints the response to stdout and exits.
+    const args = cliRunArgs(model, config.permissionMode);
 
     const proc = Bun.spawn([resolveCliBin(), ...args], {
+      stdin: promptStdin(prompt),
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
@@ -889,14 +905,10 @@ class OllamaCliAdapter implements ProviderAdapter {
     // chunk as a text event so the UI sees incremental output.
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
-    const args = [
-      "run",
-      model,
-      prompt,
-      ...permissionFlags(config.permissionMode),
-    ];
+    const args = cliRunArgs(model, config.permissionMode);
 
     const proc = Bun.spawn([resolveCliBin(), ...args], {
+      stdin: promptStdin(prompt),
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
