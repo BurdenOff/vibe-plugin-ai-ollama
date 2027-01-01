@@ -17,7 +17,7 @@
  *   - Default: SDK (with localhost host) — healthCheck reports actual state.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { Elysia } from "elysia";
 import type {
   HostServices,
@@ -966,27 +966,27 @@ class OllamaCliAdapter implements ProviderAdapter {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([resolveCliBin(), "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0) {
+    const check = await checkCliVersion();
+    switch (check.state) {
+      case "ok":
+        return { ok: true, message: `${DISPLAY_NAME} CLI ${check.version}` };
+      case "missing":
         return {
-          ok: true,
-          message: `${DISPLAY_NAME} CLI ${proc.stdout.toString().trim()}`,
+          ok: false,
+          message: `${DISPLAY_NAME} CLI not installed or not in PATH`,
         };
-      }
-      return {
-        ok: false,
-        message: `${DISPLAY_NAME} CLI not available (exit code ${proc.exitCode})`,
-      };
-    } catch {
-      return {
-        ok: false,
-        message: `${DISPLAY_NAME} CLI not installed or not in PATH`,
-      };
+      case "timeout":
+        // Installed, but too slow to answer on a busy machine: that is no
+        // reason to call it "not installed" (BOFF-36504). The status tracker
+        // of vibe-plugin-ai keeps the last known state for this error.
+        throw new StatusCheckTimeoutError(
+          `${DISPLAY_NAME} CLI is installed but did not answer \`${CLI_COMMAND} --version\` in time; the agent's machine is busy. Checking again.`,
+        );
+      case "failed":
+        return {
+          ok: false,
+          message: `${DISPLAY_NAME} CLI not available (exit code ${check.exitCode})`,
+        };
     }
   }
 }
@@ -1591,24 +1591,130 @@ void DEFAULT_MAX_TOKENS;
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([resolveCliBin(), "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
+/**
+ * Error of a status check that ran out of time. vibe-plugin-ai's status
+ * tracker keeps the provider's last known state for it, or shows it as
+ * still being checked, instead of "not installed" (BOFF-36504).
+ */
+export class StatusCheckTimeoutError extends Error {
+  readonly code = "STATUS_CHECK_TIMEOUT";
+  constructor(message: string) {
+    super(message);
+    this.name = "StatusCheckTimeoutError";
   }
-  return null;
+}
+
+/**
+ * First and second time limit of `ollama --version`. The second one is
+ * longer than vibe-plugin-ai's 20 s status wait and shorter than the 60 s
+ * after which it gives a check up.
+ */
+export const VERSION_TIMEOUTS_MS = [8_000, 45_000] as const;
+
+export type CliVersionCheck =
+  | { state: "ok"; version: string }
+  | { state: "missing" }
+  | { state: "timeout" }
+  | { state: "failed"; exitCode: number | null };
+
+/** The last version a binary answered, by path and modification time. */
+const lastGoodVersion = new Map<string, { mtimeMs: number; version: string }>();
+
+/** Forget remembered versions (after an install, and in tests). */
+export function clearCliVersionCache(): void {
+  lastGoodVersion.clear();
+}
+
+interface VersionRun {
+  exitCode: number | null;
+  stdout: string;
+  timedOut: boolean;
+}
+
+async function runVersion(bin: string, timeoutMs: number): Promise<VersionRun> {
+  const proc = Bun.spawn([bin, "--version"], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill("SIGKILL");
+  }, timeoutMs);
+  const output = new Response(proc.stdout).text();
+  const exitCode = await proc.exited;
+  clearTimeout(timer);
+  if (timedOut && exitCode !== 0) {
+    // A child of a shell wrapper can keep the pipe open after the kill;
+    // nobody waits for its output.
+    void output.catch(() => undefined);
+    return { exitCode, stdout: "", timedOut: true };
+  }
+  // A clean exit closes the pipe at once, unless a grandchild still holds it.
+  const stdout = await Promise.race([output, Bun.sleep(1_000).then(() => "")]);
+  return { exitCode, stdout, timedOut: false };
+}
+
+/**
+ * `ollama --version` without blocking the agent's event loop. It used to run
+ * with `Bun.spawnSync` and a 5 s limit, which held the whole agent while it
+ * ran and reported a CLI that is only slow on a busy machine as "not
+ * available (exit code null)" (BOFF-36504). Now it runs asynchronously, a
+ * timeout is tried once more with a longer limit, and a binary that answered
+ * before and has not changed keeps its version when a later check only runs
+ * out of time. `bin`, `run` and `mtimeOf` are replaceable for tests.
+ */
+export async function checkCliVersion(
+  timeoutsMs: readonly number[] = VERSION_TIMEOUTS_MS,
+  deps: {
+    bin?: string;
+    run?: (bin: string, timeoutMs: number) => Promise<VersionRun>;
+    mtimeOf?: (bin: string) => number;
+  } = {},
+): Promise<CliVersionCheck> {
+  const bin = deps.bin ?? resolveCliBin();
+  const run = deps.run ?? runVersion;
+  let mtimeMs: number;
+  try {
+    mtimeMs = (deps.mtimeOf ?? ((p: string) => statSync(p).mtimeMs))(bin);
+  } catch {
+    return { state: "missing" };
+  }
+  let last: VersionRun = { exitCode: null, stdout: "", timedOut: true };
+  for (const timeoutMs of timeoutsMs) {
+    try {
+      last = await run(bin, timeoutMs);
+    } catch {
+      return { state: "missing" };
+    }
+    if (!last.timedOut) break;
+  }
+  if (last.exitCode === 0) {
+    const version = last.stdout.trim() || "installed";
+    lastGoodVersion.set(bin, { mtimeMs, version });
+    return { state: "ok", version };
+  }
+  if (last.timedOut) {
+    const known = lastGoodVersion.get(bin);
+    if (known && known.mtimeMs === mtimeMs) {
+      return { state: "ok", version: known.version };
+    }
+    return { state: "timeout" };
+  }
+  return { state: "failed", exitCode: last.exitCode };
 }
 
 function createPrereqsRoutes() {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const version = getCliVersion();
+    .get("/status", async () => {
+      const check = await checkCliVersion();
+      if (check.state === "timeout") {
+        // Still being checked: nothing is missing as far as we know, and
+        // nothing should be installed over a CLI that is only slow.
+        return { satisfied: false, checking: true, missing: [] };
+      }
+      const version = check.state === "ok" ? check.version : null;
       return {
         satisfied: Boolean(version),
         missing: version
@@ -1623,13 +1729,28 @@ function createPrereqsRoutes() {
             ],
       };
     })
-    .post("/install", () => {
-      if (getCliVersion()) {
+    .post("/install", async () => {
+      const check = await checkCliVersion();
+      if (check.state === "ok") {
         return {
           ok: true,
           installed: [CLI_COMMAND],
           pendingSudo: [],
           errors: [],
+        };
+      }
+      if (check.state === "timeout") {
+        // A CLI that is only slow to answer is not installed again.
+        return {
+          ok: false,
+          installed: [],
+          pendingSudo: [],
+          errors: [
+            {
+              name: CLI_COMMAND,
+              message: `${DISPLAY_NAME} CLI is installed but did not answer \`${CLI_COMMAND} --version\` in time. Nothing was installed; check again in a minute.`,
+            },
+          ],
         };
       }
 
