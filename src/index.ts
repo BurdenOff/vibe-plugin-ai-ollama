@@ -1685,8 +1685,14 @@ export async function checkCliVersion(
   for (const timeoutMs of timeoutsMs) {
     try {
       last = await run(bin, timeoutMs);
-    } catch {
-      return { state: "missing" };
+    } catch (err) {
+      // The file was there a moment ago. Only a file that is gone now is
+      // missing; a file that cannot be started (for example no execute
+      // permission) is a CLI that fails, and its install is offered as such.
+      const code = (err as { code?: unknown } | null)?.code;
+      return code === "ENOENT"
+        ? { state: "missing" }
+        : { state: "failed", exitCode: null };
     }
     if (!last.timedOut) break;
   }

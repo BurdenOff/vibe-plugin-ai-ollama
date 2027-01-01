@@ -132,6 +132,24 @@ describe.skipIf(!posix)(
       ).toEqual({ state: "missing" });
     });
 
+    it("reports a file that exists but cannot be started as failed, not missing", async () => {
+      clearCliVersionCache();
+      const denied = Object.assign(new Error("EACCES"), { code: "EACCES" });
+      expect(
+        await checkCliVersion([50], {
+          bin: fast,
+          run: () => Promise.reject(denied),
+        }),
+      ).toEqual({ state: "failed", exitCode: null });
+      const gone = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      expect(
+        await checkCliVersion([50], {
+          bin: fast,
+          run: () => Promise.reject(gone),
+        }),
+      ).toEqual({ state: "missing" });
+    });
+
     it("gives the status tracker the STATUS_CHECK_TIMEOUT code", () => {
       const err = new StatusCheckTimeoutError("slow");
       expect(err.code).toBe("STATUS_CHECK_TIMEOUT");
